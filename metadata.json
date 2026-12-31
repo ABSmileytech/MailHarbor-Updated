@@ -1,0 +1,6 @@
+{
+  "name": "MailHarbor",
+  "description": "Multi-tenant independent webmail client for connecting and managing existing IMAP/SMTP business email accounts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
