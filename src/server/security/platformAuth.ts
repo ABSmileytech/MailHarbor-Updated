@@ -48,17 +48,44 @@ export function clearPlatformKeyCache(): void {
   cachedKeyObject = null;
 }
 
-function parseAlg(headerToken: string): string {
+function parseJwtHeader(token: string): { alg: string; kid: string | null } {
   try {
-    const [headerB64] = headerToken.split(".");
-    if (!headerB64) return "";
+    const [headerB64] = token.split(".");
+    if (!headerB64) return { alg: "", kid: null };
     const decoded = JSON.parse(
       Buffer.from(headerB64, "base64url").toString("utf8")
-    ) as { alg?: string };
-    return decoded.alg || "";
+    ) as { alg?: unknown; kid?: unknown };
+    return {
+      alg: typeof decoded.alg === "string" ? decoded.alg : "",
+      kid: typeof decoded.kid === "string" && decoded.kid.trim() ? decoded.kid.trim() : null,
+    };
   } catch {
-    return "";
+    return { alg: "", kid: null };
   }
+}
+
+function normalizePathname(raw: string): string {
+  const withoutQuery = raw.split("?")[0].split("#")[0].trim();
+  if (!withoutQuery) return "/";
+  const withLeadingSlash = withoutQuery.startsWith("/")
+    ? withoutQuery
+    : `/${withoutQuery}`;
+  return withLeadingSlash.length > 1
+    ? withLeadingSlash.replace(/\/+$/, "")
+    : withLeadingSlash;
+}
+
+function resolveClaimPathname(rawClaim: string): string | null {
+  const trimmed = rawClaim.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return normalizePathname(new URL(trimmed).pathname);
+    } catch {
+      return null;
+    }
+  }
+  return normalizePathname(trimmed);
 }
 
 /**
@@ -67,10 +94,13 @@ function parseAlg(headerToken: string): string {
  *
  * Enforces:
  * - EdDSA (Ed25519), RS256, or ES256 asymmetric signature verification
- * - Optional `X-Platform-Key-Id` validation when `PLATFORM_API_KEY_ID` is configured
+ * - Never accepts ordinary customer session cookies as platform authentication
+ * - `X-Platform-Key-Id` / JWT `kid` validation when `PLATFORM_API_KEY_ID` is configured
  * - Issuer (`iss`) and Audience (`aud`) matching
- * - Expiration (`exp`) and issued-at (`iat`) timestamp window check
- * - SHA-256 `bodyHash` claim integrity check when included in the JWT
+ * - Explicit expiration (`exp`) and issued-at (`iat`) timestamp window check
+ * - HTTP method claim (`method` / `httpMethod` / `htm`) check when present
+ * - Exact request path claim (`path` / `requestPath` / `htu`) check when present
+ * - SHA-256 body digest (`bodyHash` / `body_hash` / `bodySha256`) check when present
  * - Replay protection via unique `jti`
  * - Required `X-Idempotency-Key` or `Idempotency-Key` header for mutating endpoints
  * - Scoped permission check when `scope` / `scopes` claims are provided
@@ -90,18 +120,6 @@ export function requirePlatformAuth(requiredScope?: string) {
       return;
     }
 
-    // Optional key identifier header verification (constant-time)
-    const configuredKeyId = config.platform.apiKeyId();
-    const requestKeyId =
-      (req.headers["x-platform-key-id"] as string | undefined)?.trim() || null;
-    if (configuredKeyId && requestKeyId && !timingSafeStringEqual(requestKeyId, configuredKeyId)) {
-      res.status(401).json({
-        error: "Invalid X-Platform-Key-Id header.",
-        code: "INVALID_PLATFORM_KEY_ID",
-      });
-      return;
-    }
-
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
       res.status(401).json({
@@ -112,13 +130,41 @@ export function requirePlatformAuth(requiredScope?: string) {
     }
 
     const token = authHeader.slice(7).trim();
-    const alg = parseAlg(token);
+    const { alg, kid: jwtKeyId } = parseJwtHeader(token);
     if (alg !== "EdDSA" && alg !== "RS256" && alg !== "ES256") {
       res.status(401).json({
         error: "Unsupported signing algorithm. Use EdDSA, RS256, or ES256.",
         code: "UNSUPPORTED_ALGORITHM",
       });
       return;
+    }
+
+    // Key identifier verification (header X-Platform-Key-Id and/or JWT header kid)
+    const configuredKeyId = config.platform.apiKeyId();
+    const requestKeyId =
+      (req.headers["x-platform-key-id"] as string | undefined)?.trim() || null;
+    if (configuredKeyId) {
+      if (!requestKeyId && !jwtKeyId) {
+        res.status(401).json({
+          error: "Missing platform key identifier (X-Platform-Key-Id or JWT kid).",
+          code: "MISSING_PLATFORM_KEY_ID",
+        });
+        return;
+      }
+      if (requestKeyId && !timingSafeStringEqual(requestKeyId, configuredKeyId)) {
+        res.status(401).json({
+          error: "Invalid X-Platform-Key-Id header.",
+          code: "INVALID_PLATFORM_KEY_ID",
+        });
+        return;
+      }
+      if (jwtKeyId && !timingSafeStringEqual(jwtKeyId, configuredKeyId)) {
+        res.status(401).json({
+          error: "Invalid JWT key identifier (kid).",
+          code: "INVALID_PLATFORM_KEY_ID",
+        });
+        return;
+      }
     }
 
     let payload: JWTPayload;
@@ -139,7 +185,7 @@ export function requirePlatformAuth(requiredScope?: string) {
       return;
     }
 
-    if (!payload.jti || typeof payload.jti !== "string") {
+    if (!payload.jti || typeof payload.jti !== "string" || !payload.jti.trim()) {
       res.status(401).json({
         error: "Missing unique JWT ID (jti) for replay protection.",
         code: "MISSING_JTI",
@@ -147,7 +193,15 @@ export function requirePlatformAuth(requiredScope?: string) {
       return;
     }
 
-    if (!payload.iat || typeof payload.iat !== "number") {
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+      res.status(401).json({
+        error: "Missing expiration (exp) claim.",
+        code: "MISSING_EXP",
+      });
+      return;
+    }
+
+    if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat)) {
       res.status(401).json({
         error: "Missing issued-at (iat) timestamp.",
         code: "MISSING_IAT",
@@ -164,10 +218,52 @@ export function requirePlatformAuth(requiredScope?: string) {
       return;
     }
 
+    // Verify HTTP method claim when included in JWT (method / httpMethod / htm)
+    const rawMethodClaim =
+      payload.method ?? payload.httpMethod ?? payload.htm;
+    if (rawMethodClaim !== undefined) {
+      if (
+        typeof rawMethodClaim !== "string" ||
+        !timingSafeStringEqual(
+          rawMethodClaim.trim().toUpperCase(),
+          req.method.toUpperCase()
+        )
+      ) {
+        res.status(401).json({
+          error: "Request HTTP method does not match JWT method claim.",
+          code: "METHOD_MISMATCH",
+        });
+        return;
+      }
+    }
+
+    // Verify exact request path claim when included in JWT (path / requestPath / htu)
+    const rawPathClaim =
+      payload.path ?? payload.requestPath ?? payload.htu;
+    if (rawPathClaim !== undefined) {
+      const actualPath = normalizePathname(req.originalUrl || req.url || "/");
+      const claimedPath =
+        typeof rawPathClaim === "string"
+          ? resolveClaimPathname(rawPathClaim)
+          : null;
+      if (!claimedPath || !timingSafeStringEqual(claimedPath, actualPath)) {
+        res.status(401).json({
+          error: "Request path does not match JWT path claim.",
+          code: "PATH_MISMATCH",
+        });
+        return;
+      }
+    }
+
     // Verify raw request body integrity when `bodyHash` claim is included (Mailcore Control contract)
-    if (typeof payload.bodyHash === "string" && payload.bodyHash.trim()) {
+    const rawBodyHashClaim =
+      payload.bodyHash ?? payload.body_hash ?? payload.bodySha256;
+    if (rawBodyHashClaim !== undefined) {
       const actualHash = computeBodySha256Hex(req.rawBody);
-      if (!timingSafeHexEqual(payload.bodyHash, actualHash)) {
+      if (
+        typeof rawBodyHashClaim !== "string" ||
+        !timingSafeHexEqual(rawBodyHashClaim, actualHash)
+      ) {
         res.status(401).json({
           error: "Request body SHA-256 digest does not match JWT bodyHash claim.",
           code: "BODY_HASH_MISMATCH",
@@ -243,7 +339,7 @@ export function requirePlatformAuth(requiredScope?: string) {
       audience: Array.isArray(payload.aud)
         ? payload.aud.join(",")
         : String(payload.aud || config.platform.audience),
-      keyId: requestKeyId,
+      keyId: requestKeyId || jwtKeyId,
       jti: payload.jti,
       idempotencyKey,
       scopes: hasExplicitScopes ? scopes : ["platform:*"],

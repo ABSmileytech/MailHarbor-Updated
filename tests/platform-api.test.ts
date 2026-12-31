@@ -5,8 +5,11 @@ import { once } from "node:events";
 import type { Server } from "node:http";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../src/server/app.ts";
-import { resetStoreForTests } from "../src/server/db/store.ts";
+import { resetStoreForTests, store } from "../src/server/db/store.ts";
 import { clearPlatformKeyCache } from "../src/server/security/platformAuth.ts";
+import { signPayloadHmac } from "../src/server/services/platformSigning.ts";
+import vercelHandler, { restoreRewrittenUrl } from "../api/index.ts";
+import type { IncomingMessage } from "node:http";
 
 test("Platform Admin API enforces Ed25519 signatures, replay protection, idempotency, suspension, and usage reporting", async () => {
   resetStoreForTests();
@@ -42,11 +45,21 @@ test("Platform Admin API enforces Ed25519 signatures, replay protection, idempot
   }
 
   try {
-    // 1. Health check works without auth
+    // 1. Health check works without auth and exposes no internals
     const health = await fetch(`${baseUrl}/api/v1/platform/health`);
     assert.equal(health.status, 200);
-    const healthJson = (await health.json()) as { apiVersion: string };
+    const healthJson = (await health.json()) as {
+      status: string;
+      service: string;
+      apiVersion: string;
+      timestamp: string;
+      databaseMode?: string;
+    };
+    assert.equal(healthJson.status, "healthy");
+    assert.equal(healthJson.service, "mailharbor");
     assert.equal(healthJson.apiVersion, "v1");
+    assert.ok(!Number.isNaN(Date.parse(healthJson.timestamp)));
+    assert.equal(healthJson.databaseMode, undefined);
 
     // 2. Reject invalid signature
     const badJwt = await signToken("platform:*", wrongPrivateKey);
@@ -413,6 +426,534 @@ test("Mailcore Control contract enforces bodyHash, X-Idempotency-Key, X-Platform
     delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
     delete process.env.PLATFORM_API_KEY_ID;
     delete process.env.ENTITLEMENT_SIGNING_SECRET;
+    server.close();
+  }
+});
+
+test("Platform API strictly verifies missing auth, cookies, exp, issuer, audience, keyId, method, path, scope, unknown tenants, stale conflicts, and mailbox preservation", async () => {
+  resetStoreForTests();
+  clearPlatformKeyCache();
+
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+  const { privateKey: wrongPrivateKey } = await generateKeyPair("EdDSA");
+  process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM = await exportSPKI(publicKey);
+  process.env.PLATFORM_ADMIN_ISSUER = "mailcore-super-admin";
+  process.env.PLATFORM_ADMIN_AUDIENCE = "mailharbor-platform-api";
+  process.env.PLATFORM_API_KEY_ID = "pk_strict_01";
+  process.env.ENTITLEMENT_SIGNING_SECRET = "strict-entitlement-hmac-secret-32b";
+
+  const app = createApiApp();
+  const server: Server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function buildJwt(opts: {
+    key?: CryptoKey;
+    issuer?: string;
+    audience?: string;
+    kid?: string | null;
+    scope?: string;
+    exp?: number | string | null;
+    iat?: number;
+    jti?: string;
+    method?: string;
+    path?: string;
+    body?: string;
+    bodyHash?: string;
+  }) {
+    const claims: Record<string, unknown> = {};
+    if (opts.scope !== undefined) claims.scope = opts.scope;
+    if (opts.method !== undefined) claims.method = opts.method;
+    if (opts.path !== undefined) claims.path = opts.path;
+    if (opts.bodyHash !== undefined) {
+      claims.bodyHash = opts.bodyHash;
+    } else if (opts.body !== undefined) {
+      claims.bodyHash = crypto
+        .createHash("sha256")
+        .update(opts.body, "utf8")
+        .digest("hex");
+    }
+
+    const header: { alg: string; kid?: string } = { alg: "EdDSA" };
+    if (opts.kid !== null) {
+      header.kid = opts.kid ?? "pk_strict_01";
+    }
+
+    const jwt = new SignJWT(claims)
+      .setProtectedHeader(header)
+      .setIssuer(opts.issuer ?? "mailcore-super-admin")
+      .setAudience(opts.audience ?? "mailharbor-platform-api")
+      .setIssuedAt(opts.iat ?? Math.floor(Date.now() / 1000))
+      .setJti(opts.jti ?? crypto.randomUUID());
+
+    if (opts.exp !== null) {
+      jwt.setExpirationTime(opts.exp ?? "2m");
+    }
+
+    return jwt.sign(opts.key ?? privateKey);
+  }
+
+  try {
+    // 1. Missing auth returns 401
+    const noAuth = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`);
+    assert.equal(noAuth.status, 401);
+    assert.equal(((await noAuth.json()) as { code: string }).code, "MISSING_PLATFORM_TOKEN");
+
+    // 2. Customer session cookie is rejected as platform auth
+    const cookieOnly = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Cookie: "mh_session=fake-customer-session-token" },
+    });
+    assert.equal(cookieOnly.status, 401);
+    assert.equal(((await cookieOnly.json()) as { code: string }).code, "MISSING_PLATFORM_TOKEN");
+
+    // 3. Invalid signature returns 401
+    const badSig = await buildJwt({ key: wrongPrivateKey });
+    const badSigRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${badSig}`, "X-Platform-Key-Id": "pk_strict_01" },
+    });
+    assert.equal(badSigRes.status, 401);
+    assert.equal(((await badSigRes.json()) as { code: string }).code, "INVALID_PLATFORM_SIGNATURE");
+
+    // 4. Expired JWT returns 401
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiredJwt = await buildJwt({ iat: nowSec - 900, exp: nowSec - 600 });
+    const expiredRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${expiredJwt}`, "X-Platform-Key-Id": "pk_strict_01" },
+    });
+    assert.equal(expiredRes.status, 401);
+
+    // 5. Missing exp claim returns 401 MISSING_EXP
+    const noExpJwt = await buildJwt({ exp: null });
+    const noExpRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${noExpJwt}`, "X-Platform-Key-Id": "pk_strict_01" },
+    });
+    assert.equal(noExpRes.status, 401);
+    assert.equal(((await noExpRes.json()) as { code: string }).code, "MISSING_EXP");
+
+    // 6. Wrong issuer and wrong audience return 401
+    const wrongIssJwt = await buildJwt({ issuer: "evil-issuer" });
+    const wrongIssRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${wrongIssJwt}`, "X-Platform-Key-Id": "pk_strict_01" },
+    });
+    assert.equal(wrongIssRes.status, 401);
+
+    const wrongAudJwt = await buildJwt({ audience: "wrong-audience" });
+    const wrongAudRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${wrongAudJwt}`, "X-Platform-Key-Id": "pk_strict_01" },
+    });
+    assert.equal(wrongAudRes.status, 401);
+
+    // 7. Missing key ID (neither X-Platform-Key-Id nor JWT kid) returns 401
+    const noKidJwt = await buildJwt({ kid: null });
+    const noKidRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${noKidJwt}` },
+    });
+    assert.equal(noKidRes.status, 401);
+    assert.equal(((await noKidRes.json()) as { code: string }).code, "MISSING_PLATFORM_KEY_ID");
+
+    // 8. Mismatched JWT kid returns 401
+    const badKidJwt = await buildJwt({ kid: "wrong_kid" });
+    const badKidRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${badKidJwt}` },
+    });
+    assert.equal(badKidRes.status, 401);
+    assert.equal(((await badKidRes.json()) as { code: string }).code, "INVALID_PLATFORM_KEY_ID");
+
+    // 9. Wrong HTTP method claim returns 401 METHOD_MISMATCH
+    const wrongMethodJwt = await buildJwt({
+      method: "POST",
+      path: "/api/v1/platform/tenants/unknown-id",
+    });
+    const wrongMethodRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${wrongMethodJwt}` },
+    });
+    assert.equal(wrongMethodRes.status, 401);
+    assert.equal(((await wrongMethodRes.json()) as { code: string }).code, "METHOD_MISMATCH");
+
+    // 10. Wrong exact request path claim returns 401 PATH_MISMATCH
+    const wrongPathJwt = await buildJwt({
+      method: "GET",
+      path: "/api/v1/platform/tenants/other-tenant",
+    });
+    const wrongPathRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id`, {
+      headers: { Authorization: `Bearer ${wrongPathJwt}` },
+    });
+    assert.equal(wrongPathRes.status, 401);
+    assert.equal(((await wrongPathRes.json()) as { code: string }).code, "PATH_MISMATCH");
+
+    // 11. Insufficient scope returns 403
+    const readOnlyJwt = await buildJwt({
+      scope: "platform:tenants:read",
+      method: "PATCH",
+      path: "/api/v1/platform/tenants/unknown-id/status",
+    });
+    const badScopeRes = await fetch(`${baseUrl}/api/v1/platform/tenants/unknown-id/status`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${readOnlyJwt}`,
+        "X-Idempotency-Key": crypto.randomUUID(),
+      },
+      body: JSON.stringify({ status: "suspended" }),
+    });
+    assert.equal(badScopeRes.status, 403);
+    assert.equal(((await badScopeRes.json()) as { code: string }).code, "INSUFFICIENT_SCOPE");
+
+    // 12. Unknown tenant IDs return 404 across all tenant endpoints
+    const unknownPaths: Array<{ method: string; path: string; body?: string; scope: string }> = [
+      { method: "GET", path: "/api/v1/platform/tenants/no-such-tenant", scope: "platform:tenants:read" },
+      {
+        method: "PATCH",
+        path: "/api/v1/platform/tenants/no-such-tenant/status",
+        body: JSON.stringify({ status: "suspended" }),
+        scope: "platform:tenants:write",
+      },
+      {
+        method: "PUT",
+        path: "/api/v1/platform/tenants/no-such-tenant/subscription",
+        body: JSON.stringify({ planCode: "starter", status: "active" }),
+        scope: "platform:subscriptions:write",
+      },
+      { method: "GET", path: "/api/v1/platform/tenants/no-such-tenant/usage", scope: "platform:usage:read" },
+      {
+        method: "POST",
+        path: "/api/v1/platform/tenants/no-such-tenant/usage",
+        body: JSON.stringify({ userCount: 1 }),
+        scope: "platform:usage:write",
+      },
+    ];
+    for (const item of unknownPaths) {
+      const token = await buildJwt({
+        scope: item.scope,
+        method: item.method,
+        path: item.path,
+        body: item.body ?? "",
+      });
+      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+      if (item.body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        headers["X-Idempotency-Key"] = crypto.randomUUID();
+      }
+      const res = await fetch(`${baseUrl}${item.path}`, {
+        method: item.method,
+        headers,
+        body: item.body,
+      });
+      assert.equal(res.status, 404, `Expected 404 for ${item.method} ${item.path}`);
+    }
+
+    // 13. Seed a tenant with a user + connected mailbox to verify data preservation on suspension
+    const tenant = await store.createTenant({
+      externalTenantId: "tnt_preserve_01",
+      name: "Preserve Corp",
+      slug: "preserve-corp",
+      accountType: "business",
+      status: "active",
+    });
+    const user = await store.createUser({
+      email: "owner@preserve.example",
+      fullName: "Preserve Owner",
+      passwordHash: "hashed-pw",
+      status: "active",
+      emailVerifiedAt: new Date(),
+    });
+    await store.createMembership({
+      tenantId: tenant.id,
+      userId: user.id,
+      role: "owner",
+      isPrimary: true,
+    });
+    await store.createEmailAccountWithCredentials(
+      {
+        tenantId: tenant.id,
+        ownerUserId: user.id,
+        emailAddress: "sales@preserve.example",
+        displayName: "Sales",
+        isPrimary: true,
+        providerLabel: "Custom",
+        imapHost: "imap.preserve.example",
+        imapPort: 993,
+        imapEncryption: "ssl_tls",
+        imapUsername: "sales@preserve.example",
+        smtpHost: "smtp.preserve.example",
+        smtpPort: 465,
+        smtpEncryption: "ssl_tls",
+        smtpUsername: "sales@preserve.example",
+        status: "connected",
+        webmailLoginEnabled: false,
+        webmailPasswordHash: null,
+        avatarDataUrl: null,
+        avatarMimeType: null,
+        includeAvatarSignature: false,
+        lastError: null,
+        lastSyncedAt: null,
+      },
+      {
+        imapCiphertext: "c1",
+        imapIv: "iv1",
+        imapAuthTag: "tag1",
+        smtpCiphertext: "c2",
+        smtpIv: "iv2",
+        smtpAuthTag: "tag2",
+        keyVersion: 1,
+      }
+    );
+
+    // Update subscription to v3 with valid HMAC signature
+    const subPayloadCore = { tenantId: "tnt_preserve_01", planCode: "professional", version: 3 };
+    const subBody = JSON.stringify({
+      planCode: "professional",
+      status: "active",
+      sourceVersion: 3,
+      entitlement: subPayloadCore,
+      signature: signPayloadHmac(subPayloadCore),
+    });
+    const subJwt = await buildJwt({
+      method: "PUT",
+      path: "/api/v1/platform/tenants/tnt_preserve_01/subscription",
+      body: subBody,
+      scope: "platform:subscriptions:write",
+    });
+    const subOk = await fetch(`${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/subscription`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${subJwt}`,
+        "X-Idempotency-Key": crypto.randomUUID(),
+      },
+      body: subBody,
+    });
+    assert.equal(subOk.status, 200);
+
+    // Stale subscription version conflict (v2 < v3) returns 409 and records jti against replay
+    const staleSubBody = JSON.stringify({
+      planCode: "free",
+      status: "active",
+      sourceVersion: 2,
+    });
+    const staleSubJti = crypto.randomUUID();
+    const staleSubJwt = await buildJwt({
+      jti: staleSubJti,
+      method: "PUT",
+      path: "/api/v1/platform/tenants/tnt_preserve_01/subscription",
+      body: staleSubBody,
+      scope: "platform:subscriptions:write",
+    });
+    const staleSubRes = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/subscription`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${staleSubJwt}`,
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: staleSubBody,
+      }
+    );
+    assert.equal(staleSubRes.status, 409);
+    assert.equal(((await staleSubRes.json()) as { code: string }).code, "STALE_VERSION");
+
+    // Replaying the rejected stale jti returns 409 REPLAY_DETECTED
+    const replayStaleRes = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/subscription`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${staleSubJwt}`,
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: staleSubBody,
+      }
+    );
+    assert.equal(replayStaleRes.status, 409);
+    assert.equal(((await replayStaleRes.json()) as { code: string }).code, "REPLAY_DETECTED");
+
+    // Out-of-order status update (stale timestamp and stale sourceVersion) returns 409
+    const oldStatusBody = JSON.stringify({
+      status: "suspended",
+      effectiveAt: "2020-01-01T00:00:00.000Z",
+    });
+    const oldStatusJwt = await buildJwt({
+      method: "PATCH",
+      path: "/api/v1/platform/tenants/tnt_preserve_01/status",
+      body: oldStatusBody,
+      scope: "platform:tenants:write",
+    });
+    const oldStatusRes = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${oldStatusJwt}`,
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: oldStatusBody,
+      }
+    );
+    assert.equal(oldStatusRes.status, 409);
+    assert.equal(((await oldStatusRes.json()) as { code: string }).code, "STALE_STATUS_UPDATE");
+
+    // Suspend tenant — mailboxes MUST remain preserved
+    const suspendBody = JSON.stringify({ status: "suspended", reason: "Billing review" });
+    const suspendJwt = await buildJwt({
+      method: "PATCH",
+      path: "/api/v1/platform/tenants/tnt_preserve_01/status",
+      body: suspendBody,
+      scope: "platform:tenants:write",
+    });
+    const suspendRes = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${suspendJwt}`,
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: suspendBody,
+      }
+    );
+    assert.equal(suspendRes.status, 200);
+    const mailboxesAfterSuspend = await store.listEmailAccounts(tenant.id);
+    assert.equal(mailboxesAfterSuspend.length, 1);
+
+    // Licence validation reports suspended / invalid while suspended
+    const getSuspendedJwt = await buildJwt({
+      method: "GET",
+      path: "/api/v1/platform/tenants/tnt_preserve_01",
+      body: "",
+      scope: "platform:tenants:read",
+    });
+    const getSuspended = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01`,
+      { headers: { Authorization: `Bearer ${getSuspendedJwt}` } }
+    );
+    const getSuspendedJson = (await getSuspended.json()) as {
+      licence: { licenceKey: string; signature: string };
+    };
+    const valSuspBody = JSON.stringify({
+      licenceKey: getSuspendedJson.licence.licenceKey,
+      tenantId: "tnt_preserve_01",
+      signature: getSuspendedJson.licence.signature,
+    });
+    const valSuspJwt = await buildJwt({
+      method: "POST",
+      path: "/api/v1/platform/licences/validate",
+      body: valSuspBody,
+      scope: "platform:tenants:read",
+    });
+    const valSuspRes = await fetch(`${baseUrl}/api/v1/platform/licences/validate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${valSuspJwt}`,
+        "X-Idempotency-Key": crypto.randomUUID(),
+      },
+      body: valSuspBody,
+    });
+    assert.equal(valSuspRes.status, 200);
+    const valSuspJson = (await valSuspRes.json()) as { valid: boolean; status: string };
+    assert.equal(valSuspJson.valid, false);
+    assert.equal(valSuspJson.status, "suspended");
+
+    // Reactivate tenant — mailboxes still intact
+    const reactivateBody = JSON.stringify({ status: "active" });
+    const reactivateJwt = await buildJwt({
+      method: "PATCH",
+      path: "/api/v1/platform/tenants/tnt_preserve_01/status",
+      body: reactivateBody,
+      scope: "platform:tenants:write",
+    });
+    const reactivateRes = await fetch(
+      `${baseUrl}/api/v1/platform/tenants/tnt_preserve_01/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${reactivateJwt}`,
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: reactivateBody,
+      }
+    );
+    assert.equal(reactivateRes.status, 200);
+    const mailboxesAfterReactivate = await store.listEmailAccounts(tenant.id);
+    assert.equal(mailboxesAfterReactivate.length, 1);
+
+    // Unknown tenant licence validation without signature returns valid: false, status: not_found
+    const unknownValBody = JSON.stringify({
+      licenceKey: "MC-AAAA-BBBB-CCCC-DDDD",
+      tenantId: "tnt_does_not_exist",
+    });
+    const unknownValJwt = await buildJwt({
+      method: "POST",
+      path: "/api/v1/platform/licences/validate",
+      body: unknownValBody,
+      scope: "platform:tenants:read",
+    });
+    const unknownValRes = await fetch(`${baseUrl}/api/v1/platform/licences/validate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${unknownValJwt}`,
+        "X-Idempotency-Key": crypto.randomUUID(),
+      },
+      body: unknownValBody,
+    });
+    assert.equal(unknownValRes.status, 200);
+    const unknownValJson = (await unknownValRes.json()) as { valid: boolean; status: string };
+    assert.equal(unknownValJson.valid, false);
+    assert.equal(unknownValJson.status, "not_found");
+  } finally {
+    delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
+    delete process.env.PLATFORM_ADMIN_ISSUER;
+    delete process.env.PLATFORM_ADMIN_AUDIENCE;
+    delete process.env.PLATFORM_API_KEY_ID;
+    delete process.env.ENTITLEMENT_SIGNING_SECRET;
+    server.close();
+  }
+});
+
+test("Vercel serverless entry point restores rewritten /api/v1/platform/* URLs and forwards to Express", async () => {
+  const req1 = {
+    url: "/api/index?__mh_path=v1/platform/tenants/tnt_1/usage&window=30d",
+    headers: {},
+  } as unknown as IncomingMessage;
+  restoreRewrittenUrl(req1);
+  assert.equal(req1.url, "/api/v1/platform/tenants/tnt_1/usage?window=30d");
+
+  const req2 = {
+    url: "/api/index",
+    headers: { "x-vercel-original-url": "/api/v1/platform/health?check=1" },
+  } as unknown as IncomingMessage;
+  restoreRewrittenUrl(req2);
+  assert.equal(req2.url, "/api/v1/platform/health?check=1");
+
+  const traversalReq = {
+    url: "/api/index?__mh_path=../../etc/passwd",
+    headers: {},
+  } as unknown as IncomingMessage;
+  restoreRewrittenUrl(traversalReq);
+  assert.equal(traversalReq.url, "/api/index");
+
+  // Full HTTP roundtrip through the exported Vercel handler with rewritten URL
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => vercelHandler(req, res));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/index?__mh_path=v1/platform/health`);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { status: string; service: string; apiVersion: string };
+    assert.equal(json.status, "healthy");
+    assert.equal(json.service, "mailharbor");
+    assert.equal(json.apiVersion, "v1");
+  } finally {
     server.close();
   }
 });

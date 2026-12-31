@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { isPostgresActive, store } from "../db/store.ts";
+import { store } from "../db/store.ts";
 import { config } from "../config.ts";
 import { requirePlatformAuth } from "../security/platformAuth.ts";
 import {
@@ -74,6 +74,10 @@ const createTenantSchema = z
 const statusUpdateSchema = z.object({
   status: z.enum(["active", "suspended", "grace_period", "deactivated"]),
   reason: z.string().trim().max(300).nullable().optional(),
+  sourceVersion: z.number().int().min(1).optional(),
+  effectiveAt: z.string().datetime().optional(),
+  occurredAt: z.string().datetime().optional(),
+  updatedAt: z.string().datetime().optional(),
 });
 
 const subscriptionUpdateSchema = z
@@ -95,6 +99,8 @@ const subscriptionUpdateSchema = z
     sourceVersion: z.number().int().min(1).optional(),
     expiresAt: z.string().datetime().nullable().optional(),
     gracePeriodEndsAt: z.string().datetime().nullable().optional(),
+    signature: z.string().trim().max(256).optional(),
+    entitlement: z.record(z.string(), z.unknown()).optional(),
   })
   .refine((data) => Boolean(data.planCode || data.planType), {
     message: "planCode (or planType) is required.",
@@ -126,10 +132,10 @@ function slugify(name: string): string {
   return `${base || "tenant"}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-// Public minimal API root & health endpoints (no secrets, no tenant data)
+// Public minimal API root & health endpoints (no secrets, env vars, DB credentials, or tenant data)
 platformRouter.get("/", (_req, res) => {
   res.json({
-    service: "mailharbor-client-api",
+    service: "mailharbor",
     apiVersion: "v1",
     status: "healthy",
     healthEndpoint: "/api/v1/platform/health",
@@ -140,9 +146,8 @@ platformRouter.get("/", (_req, res) => {
 platformRouter.get("/health", (_req, res) => {
   res.json({
     status: "healthy",
-    service: "mailharbor-client-api",
+    service: "mailharbor",
     apiVersion: "v1",
-    databaseMode: isPostgresActive() ? "postgresql" : "local_embedded",
     timestamp: new Date().toISOString(),
   });
 });
@@ -393,6 +398,61 @@ platformRouter.patch(
       }
 
       const input = statusUpdateSchema.parse(req.body);
+
+      // Protect against out-of-order status updates using timestamp or entitlement version
+      const eventTimeRaw = input.effectiveAt ?? input.occurredAt ?? input.updatedAt;
+      if (eventTimeRaw) {
+        const eventMs = new Date(eventTimeRaw).getTime();
+        if (Number.isFinite(eventMs) && eventMs < existing.updatedAt.getTime()) {
+          const conflictBody = {
+            error: "Out-of-order status update ignored.",
+            code: "STALE_STATUS_UPDATE",
+            currentStatus: existing.status,
+            currentUpdatedAt: existing.updatedAt.toISOString(),
+          };
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            tenantId: existing.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/status`,
+            method: "PATCH",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: 409,
+            responseBody: conflictBody,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(409).json(conflictBody);
+          return;
+        }
+      }
+
+      if (input.sourceVersion !== undefined) {
+        const currentEntitlement = await store.getOrCreateEntitlement(existing.id);
+        if (input.sourceVersion < currentEntitlement.sourceVersion) {
+          const conflictBody = {
+            error: "Stale status update version ignored.",
+            code: "STALE_STATUS_UPDATE",
+            currentVersion: currentEntitlement.sourceVersion,
+            currentStatus: existing.status,
+          };
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            tenantId: existing.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/status`,
+            method: "PATCH",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: 409,
+            responseBody: conflictBody,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(409).json(conflictBody);
+          return;
+        }
+      }
+
       const updated = await store.updateTenantStatus(
         existing.id,
         input.status,
@@ -478,14 +538,52 @@ platformRouter.put(
       }
 
       const input = subscriptionUpdateSchema.parse(req.body);
+
+      if (input.signature && input.entitlement) {
+        const validSig = verifyPayloadHmac(input.entitlement, input.signature);
+        if (!validSig) {
+          const sigError = {
+            error: "Signed entitlement HMAC signature verification failed.",
+            code: "INVALID_ENTITLEMENT_SIGNATURE",
+          };
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            tenantId: tenant.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
+            method: "PUT",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: 401,
+            responseBody: sigError,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(401).json(sigError);
+          return;
+        }
+      }
+
       const existing = await store.getOrCreateEntitlement(tenant.id);
       const nextVersion = input.sourceVersion ?? existing.sourceVersion + 1;
       if (input.sourceVersion !== undefined && input.sourceVersion < existing.sourceVersion) {
-        res.status(409).json({
+        const conflictBody = {
           error: "Stale entitlement version ignored.",
           code: "STALE_VERSION",
           currentVersion: existing.sourceVersion,
+        };
+        await store.recordPlatformEvent({
+          jti: caller.jti,
+          idempotencyKey: caller.idempotencyKey,
+          tenantId: tenant.id,
+          endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
+          method: "PUT",
+          issuer: caller.issuer,
+          status: "rejected",
+          responseCode: 409,
+          responseBody: conflictBody,
+          requestTimestamp: caller.issuedAt,
         });
+        res.status(409).json(conflictBody);
         return;
       }
 
@@ -719,6 +817,16 @@ platformRouter.post(
             ? input.licenceKey === deriveLicenceKey(extKey || tenant.id) &&
               (!input.signature || signatureVerified)
             : false;
+      } else if (input.tenantId) {
+        if (input.signature && signatureVerified) {
+          valid = /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/i.test(
+            input.licenceKey
+          );
+          status = valid ? input.status ?? "active" : "invalid";
+        } else {
+          valid = false;
+          status = "not_found";
+        }
       } else {
         const formatOk = /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/i.test(
           input.licenceKey
@@ -753,3 +861,7 @@ platformRouter.post(
     }
   }
 );
+
+platformRouter.use((_req, res) => {
+  res.status(404).json({ error: "API route not found.", code: "NOT_FOUND" });
+});
