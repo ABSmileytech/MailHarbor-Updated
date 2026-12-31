@@ -862,6 +862,27 @@ platformRouter.post(
   }
 );
 
+function methodNotAllowed(allowedMethods: string[]) {
+  return (req: import("express").Request, res: import("express").Response) => {
+    res.setHeader("Allow", allowedMethods.join(", "));
+    res.status(405).json({
+      error: `Method ${req.method} is not allowed on this endpoint. Use ${allowedMethods.join(" or ")}.`,
+      code: "METHOD_NOT_ALLOWED",
+      allowedMethods,
+    });
+  };
+}
+
+// Return 405 (instead of 404) when a known platform endpoint is called with the wrong HTTP method
+platformRouter.all("/", methodNotAllowed(["GET"]));
+platformRouter.all("/health", methodNotAllowed(["GET"]));
+platformRouter.all("/tenants", methodNotAllowed(["POST"]));
+platformRouter.all("/tenants/:tenantId", methodNotAllowed(["GET"]));
+platformRouter.all("/tenants/:tenantId/status", methodNotAllowed(["PATCH"]));
+platformRouter.all("/tenants/:tenantId/subscription", methodNotAllowed(["PUT"]));
+platformRouter.all("/tenants/:tenantId/usage", methodNotAllowed(["GET", "POST"]));
+platformRouter.all("/licences/validate", methodNotAllowed(["POST"]));
+
 platformRouter.use((_req, res) => {
   res.status(404).json({ error: "API route not found.", code: "NOT_FOUND" });
 });

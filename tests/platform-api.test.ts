@@ -953,6 +953,25 @@ test("Vercel serverless entry point restores rewritten /api/v1/platform/* URLs a
     assert.equal(json.status, "healthy");
     assert.equal(json.service, "mailharbor");
     assert.equal(json.apiVersion, "v1");
+
+    // Wrong HTTP method on known platform endpoints returns 405 with Allow header (not 404)
+    const checks: Array<{ path: string; method: string; allow: string }> = [
+      { path: "v1/platform/tenants", method: "GET", allow: "POST" },
+      { path: "v1/platform/licences/validate", method: "GET", allow: "POST" },
+      { path: "v1/platform/health", method: "POST", allow: "GET" },
+      { path: "v1/platform/tenants/tnt_1/status", method: "GET", allow: "PATCH" },
+      { path: "v1/platform/tenants/tnt_1/subscription", method: "GET", allow: "PUT" },
+      { path: "v1/platform/tenants/tnt_1/usage", method: "DELETE", allow: "GET, POST" },
+    ];
+    for (const check of checks) {
+      const r = await fetch(`http://127.0.0.1:${port}/api/index?__mh_path=${check.path}`, {
+        method: check.method,
+      });
+      assert.equal(r.status, 405, `Expected 405 for ${check.method} /api/${check.path}`);
+      assert.equal(r.headers.get("allow"), check.allow);
+      const body = (await r.json()) as { code: string; allowedMethods: string[] };
+      assert.equal(body.code, "METHOD_NOT_ALLOWED");
+    }
   } finally {
     server.close();
   }
