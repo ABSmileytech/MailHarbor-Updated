@@ -31,15 +31,46 @@ async function resolveTenant(idOrExternalId: string) {
   return store.findTenantByExternalId(idOrExternalId);
 }
 
+function normalizePlanCode(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "pro" || lower === "business_pro") return "professional";
+  return lower || "free";
+}
+
+function normalizeLicenseStatus(
+  raw: string | undefined
+): "active" | "grace_period" | "suspended" | "expired" {
+  const lower = (raw ?? "active").trim().toLowerCase();
+  if (lower === "active" || lower === "trialing" || lower === "trial") {
+    return "active";
+  }
+  if (lower === "grace_period" || lower === "past_due") {
+    return "grace_period";
+  }
+  if (lower === "suspended" || lower === "paused") {
+    return "suspended";
+  }
+  if (lower === "expired" || lower === "cancelled" || lower === "canceled" || lower === "revoked") {
+    return "expired";
+  }
+  return "active";
+}
+
 function getPlanDefaults(planCode: string) {
-  const normalized = planCode.trim().toLowerCase();
+  const normalized = normalizePlanCode(planCode);
   const entry = PLAN_CATALOG.find((p) => p.planType === normalized);
   return {
-    planType: normalized || "free",
-    maxUsers: entry?.maxUsers ?? config.defaultFreePlan.maxUsers,
-    maxMailboxes: entry?.maxMailboxes ?? config.defaultFreePlan.maxMailboxes,
+    planType: normalized,
+    maxUsers:
+      entry === undefined
+        ? config.defaultFreePlan.maxUsers
+        : (entry.maxUsers ?? 10000),
+    maxMailboxes:
+      entry === undefined
+        ? config.defaultFreePlan.maxMailboxes
+        : (entry.maxMailboxes ?? 10000),
     maxAttachmentSizeMb: config.defaultFreePlan.maxAttachmentSizeMb,
-    features: getPlanFeatures(normalized || "free"),
+    features: getPlanFeatures(normalized),
   };
 }
 
@@ -80,32 +111,73 @@ const statusUpdateSchema = z.object({
   updatedAt: z.string().datetime().optional(),
 });
 
+const isoDateTimeOrNullSchema = z
+  .string()
+  .datetime({ offset: true })
+  .or(z.literal(""))
+  .nullable()
+  .optional()
+  .transform((val) => (val === "" ? null : val));
+
+const subscriptionStatusSchema = z.enum([
+  "active",
+  "trialing",
+  "trial",
+  "grace_period",
+  "past_due",
+  "suspended",
+  "paused",
+  "expired",
+  "cancelled",
+  "canceled",
+  "revoked",
+]);
+
+const positiveIntOrNullSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(100000)
+  .nullable()
+  .optional();
+
 const subscriptionUpdateSchema = z
   .object({
     // Mailcore Control contract fields
     planCode: z.string().trim().min(1).max(40).optional(),
-    status: z
-      .enum(["active", "grace_period", "suspended", "expired"])
-      .optional(),
+    status: subscriptionStatusSchema.optional(),
+    version: z.number().int().min(1).optional(),
+    maxPrimaryMailboxes: z.number().int().min(0).max(100000).nullable().optional(),
+    maxConnectedAccounts: z.number().int().min(0).max(100000).nullable().optional(),
+    maxTotalMailboxes: positiveIntOrNullSchema,
     // Legacy MailHarbor contract fields
     planType: z.string().trim().min(1).max(40).optional(),
-    maxUsers: z.number().int().min(1).max(10000).optional(),
-    maxMailboxes: z.number().int().min(1).max(10000).optional(),
-    maxAttachmentSizeMb: z.number().int().min(1).max(100).optional(),
+    maxUsers: positiveIntOrNullSchema,
+    maxMailboxes: positiveIntOrNullSchema,
+    maxAttachmentSizeMb: z.number().int().min(1).max(100).nullable().optional(),
     features: z.array(z.string()).optional(),
-    licenseStatus: z
-      .enum(["active", "grace_period", "suspended", "expired"])
-      .optional(),
+    licenseStatus: subscriptionStatusSchema.optional(),
     sourceVersion: z.number().int().min(1).optional(),
-    expiresAt: z.string().datetime().nullable().optional(),
-    gracePeriodEndsAt: z.string().datetime().nullable().optional(),
+    expiresAt: isoDateTimeOrNullSchema,
+    gracePeriodEndsAt: isoDateTimeOrNullSchema,
     signature: z.string().trim().max(256).optional(),
     entitlement: z.record(z.string(), z.unknown()).optional(),
   })
-  .refine((data) => Boolean(data.planCode || data.planType), {
-    message: "planCode (or planType) is required.",
-    path: ["planCode"],
-  });
+  .refine(
+    (data) =>
+      Boolean(
+        data.planCode ||
+          data.planType ||
+          (typeof data.entitlement?.planCode === "string" &&
+            data.entitlement.planCode.trim()) ||
+          (typeof data.entitlement?.planType === "string" &&
+            data.entitlement.planType.trim())
+      ),
+    {
+      message: "planCode (or planType) is required.",
+      path: ["planCode"],
+    }
+  );
 
 const usageSyncSchema = z.object({
   userCount: z.number().int().min(0).max(1_000_000).optional(),
@@ -533,15 +605,36 @@ platformRouter.put(
       const caller = req.platformCaller!;
       const tenant = await resolveTenant(req.params.tenantId);
       if (!tenant) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        console.warn("[platform-api] subscription sync tenant not found", {
+          tenantParam: req.params.tenantId,
+          code: "TENANT_NOT_FOUND",
+        });
+        res.status(404).json({
+          error:
+            "Tenant not found for this tenantId. Provision the tenant first via POST /api/v1/platform/tenants or link its externalTenantId.",
+          code: "TENANT_NOT_FOUND",
+        });
         return;
       }
 
-      const input = subscriptionUpdateSchema.parse(req.body);
+      const parsed = subscriptionUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        console.warn("[platform-api] subscription sync validation failed", {
+          tenantId: tenant.id,
+          issues: parsed.error.issues.map((i) => i.path.join(".")),
+        });
+        throw parsed.error;
+      }
+      const input = parsed.data;
+      const entObj = input.entitlement ?? {};
 
       if (input.signature && input.entitlement) {
         const validSig = verifyPayloadHmac(input.entitlement, input.signature);
         if (!validSig) {
+          console.warn("[platform-api] subscription sync invalid entitlement signature", {
+            tenantId: tenant.id,
+            code: "INVALID_ENTITLEMENT_SIGNATURE",
+          });
           const sigError = {
             error: "Signed entitlement HMAC signature verification failed.",
             code: "INVALID_ENTITLEMENT_SIGNATURE",
@@ -564,8 +657,21 @@ platformRouter.put(
       }
 
       const existing = await store.getOrCreateEntitlement(tenant.id);
-      const nextVersion = input.sourceVersion ?? existing.sourceVersion + 1;
-      if (input.sourceVersion !== undefined && input.sourceVersion < existing.sourceVersion) {
+      const suppliedVersion =
+        input.sourceVersion ??
+        input.version ??
+        (typeof entObj.sourceVersion === "number"
+          ? entObj.sourceVersion
+          : typeof entObj.version === "number"
+            ? entObj.version
+            : undefined);
+      const nextVersion = suppliedVersion ?? existing.sourceVersion + 1;
+      if (suppliedVersion !== undefined && suppliedVersion < existing.sourceVersion) {
+        console.warn("[platform-api] subscription sync stale version", {
+          tenantId: tenant.id,
+          suppliedVersion,
+          currentVersion: existing.sourceVersion,
+        });
         const conflictBody = {
           error: "Stale entitlement version ignored.",
           code: "STALE_VERSION",
@@ -587,27 +693,98 @@ platformRouter.put(
         return;
       }
 
-      const targetPlan = (input.planCode ?? input.planType)!;
+      const targetPlan = String(
+        input.planCode ??
+          input.planType ??
+          entObj.planCode ??
+          entObj.planType
+      );
       const defaults = getPlanDefaults(targetPlan);
-      const nextStatus = input.status ?? input.licenseStatus ?? "active";
+      const rawStatus =
+        input.status ??
+        input.licenseStatus ??
+        (typeof entObj.licenseStatus === "string"
+          ? entObj.licenseStatus
+          : typeof entObj.status === "string"
+            ? entObj.status
+            : undefined);
+      const nextStatus = normalizeLicenseStatus(rawStatus);
+
+      const asPositiveInt = (v: unknown): number | undefined =>
+        typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+
+      const resolvedMaxUsers =
+        input.maxUsers === null
+          ? 10000
+          : (input.maxUsers ?? asPositiveInt(entObj.maxUsers) ?? defaults.maxUsers);
+
+      const combinedMailboxes =
+        typeof input.maxPrimaryMailboxes === "number" ||
+        typeof input.maxConnectedAccounts === "number"
+          ? (input.maxPrimaryMailboxes ?? 1) + (input.maxConnectedAccounts ?? 0)
+          : undefined;
+
+      const resolvedMaxMailboxes =
+        input.maxMailboxes === null ||
+        input.maxTotalMailboxes === null ||
+        (input.maxMailboxes === undefined &&
+          input.maxTotalMailboxes === undefined &&
+          (input.maxPrimaryMailboxes === null ||
+            input.maxConnectedAccounts === null))
+          ? 10000
+          : (input.maxMailboxes ??
+            input.maxTotalMailboxes ??
+            (combinedMailboxes && combinedMailboxes > 0
+              ? combinedMailboxes
+              : undefined) ??
+            asPositiveInt(entObj.maxTotalMailboxes) ??
+            asPositiveInt(entObj.maxMailboxes) ??
+            defaults.maxMailboxes);
+
+      const resolvedMaxAttachmentSizeMb =
+        input.maxAttachmentSizeMb === null
+          ? defaults.maxAttachmentSizeMb
+          : (input.maxAttachmentSizeMb ??
+            asPositiveInt(entObj.maxAttachmentSizeMb) ??
+            defaults.maxAttachmentSizeMb);
+
+      const resolvedFeatures =
+        input.features ??
+        (Array.isArray(entObj.features) &&
+        entObj.features.every((f) => typeof f === "string")
+          ? (entObj.features as string[])
+          : defaults.features);
+
       const now = new Date();
-      const expiresAt =
+      const rawExpiresAt =
         input.expiresAt !== undefined
           ? input.expiresAt
-            ? new Date(input.expiresAt)
+          : typeof entObj.expiresAt === "string" || entObj.expiresAt === null
+            ? (entObj.expiresAt as string | null)
+            : undefined;
+      const parsedExpiresAt =
+        rawExpiresAt !== undefined
+          ? rawExpiresAt
+            ? new Date(rawExpiresAt)
             : null
           : existing.expiresAt;
+      const expiresAt =
+        parsedExpiresAt && !Number.isNaN(parsedExpiresAt.getTime())
+          ? parsedExpiresAt
+          : rawExpiresAt === null
+            ? null
+            : existing.expiresAt;
+
       const gracePeriodEndsAt = input.gracePeriodEndsAt
         ? new Date(input.gracePeriodEndsAt)
         : defaultGraceEndDate(expiresAt ?? now);
 
       await store.upsertEntitlement(tenant.id, {
         planType: defaults.planType,
-        maxUsers: input.maxUsers ?? defaults.maxUsers,
-        maxMailboxes: input.maxMailboxes ?? defaults.maxMailboxes,
-        maxAttachmentSizeMb:
-          input.maxAttachmentSizeMb ?? defaults.maxAttachmentSizeMb,
-        features: input.features ?? defaults.features,
+        maxUsers: resolvedMaxUsers,
+        maxMailboxes: resolvedMaxMailboxes,
+        maxAttachmentSizeMb: resolvedMaxAttachmentSizeMb,
+        features: resolvedFeatures,
         licenseStatus: nextStatus,
         sourceVersion: nextVersion,
         verifiedAt: now,

@@ -111,31 +111,45 @@ export function requirePlatformAuth(requiredScope?: string) {
     res: Response,
     next: NextFunction
   ): Promise<void> => {
+    const rejectAuth = (status: number, code: string, error: string): void => {
+      const safePath = normalizePathname(req.originalUrl || req.url || "/");
+      console.warn("[platform-api] auth rejected", {
+        method: req.method,
+        path: safePath,
+        status,
+        code,
+      });
+      res.status(status).json({ error, code });
+    };
+
     const publicKeyPem = config.platform.publicKeyPem();
     if (!publicKeyPem) {
-      res.status(503).json({
-        error: "Platform administrative integration key is not configured.",
-        code: "PLATFORM_AUTH_NOT_CONFIGURED",
-      });
+      rejectAuth(
+        503,
+        "PLATFORM_AUTH_NOT_CONFIGURED",
+        "Platform administrative integration key is not configured."
+      );
       return;
     }
 
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      res.status(401).json({
-        error: "Missing Bearer authorization token.",
-        code: "MISSING_PLATFORM_TOKEN",
-      });
+      rejectAuth(
+        401,
+        "MISSING_PLATFORM_TOKEN",
+        "Missing Bearer authorization token."
+      );
       return;
     }
 
     const token = authHeader.slice(7).trim();
     const { alg, kid: jwtKeyId } = parseJwtHeader(token);
     if (alg !== "EdDSA" && alg !== "RS256" && alg !== "ES256") {
-      res.status(401).json({
-        error: "Unsupported signing algorithm. Use EdDSA, RS256, or ES256.",
-        code: "UNSUPPORTED_ALGORITHM",
-      });
+      rejectAuth(
+        401,
+        "UNSUPPORTED_ALGORITHM",
+        "Unsupported signing algorithm. Use EdDSA, RS256, or ES256."
+      );
       return;
     }
 
@@ -145,24 +159,27 @@ export function requirePlatformAuth(requiredScope?: string) {
       (req.headers["x-platform-key-id"] as string | undefined)?.trim() || null;
     if (configuredKeyId) {
       if (!requestKeyId && !jwtKeyId) {
-        res.status(401).json({
-          error: "Missing platform key identifier (X-Platform-Key-Id or JWT kid).",
-          code: "MISSING_PLATFORM_KEY_ID",
-        });
+        rejectAuth(
+          401,
+          "MISSING_PLATFORM_KEY_ID",
+          "Missing platform key identifier (X-Platform-Key-Id or JWT kid)."
+        );
         return;
       }
       if (requestKeyId && !timingSafeStringEqual(requestKeyId, configuredKeyId)) {
-        res.status(401).json({
-          error: "Invalid X-Platform-Key-Id header.",
-          code: "INVALID_PLATFORM_KEY_ID",
-        });
+        rejectAuth(
+          401,
+          "INVALID_PLATFORM_KEY_ID",
+          "Invalid X-Platform-Key-Id header."
+        );
         return;
       }
       if (jwtKeyId && !timingSafeStringEqual(jwtKeyId, configuredKeyId)) {
-        res.status(401).json({
-          error: "Invalid JWT key identifier (kid).",
-          code: "INVALID_PLATFORM_KEY_ID",
-        });
+        rejectAuth(
+          401,
+          "INVALID_PLATFORM_KEY_ID",
+          "Invalid JWT key identifier (kid)."
+        );
         return;
       }
     }
@@ -178,43 +195,40 @@ export function requirePlatformAuth(requiredScope?: string) {
       });
       payload = verified.payload;
     } catch {
-      res.status(401).json({
-        error: "Invalid or expired platform signature.",
-        code: "INVALID_PLATFORM_SIGNATURE",
-      });
+      rejectAuth(
+        401,
+        "INVALID_PLATFORM_SIGNATURE",
+        "Invalid or expired platform signature."
+      );
       return;
     }
 
     if (!payload.jti || typeof payload.jti !== "string" || !payload.jti.trim()) {
-      res.status(401).json({
-        error: "Missing unique JWT ID (jti) for replay protection.",
-        code: "MISSING_JTI",
-      });
+      rejectAuth(
+        401,
+        "MISSING_JTI",
+        "Missing unique JWT ID (jti) for replay protection."
+      );
       return;
     }
 
     if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
-      res.status(401).json({
-        error: "Missing expiration (exp) claim.",
-        code: "MISSING_EXP",
-      });
+      rejectAuth(401, "MISSING_EXP", "Missing expiration (exp) claim.");
       return;
     }
 
     if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat)) {
-      res.status(401).json({
-        error: "Missing issued-at (iat) timestamp.",
-        code: "MISSING_IAT",
-      });
+      rejectAuth(401, "MISSING_IAT", "Missing issued-at (iat) timestamp.");
       return;
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
     if (Math.abs(nowSec - payload.iat) > config.platform.clockSkewSeconds) {
-      res.status(401).json({
-        error: "Request timestamp is outside the allowed clock skew window.",
-        code: "TIMESTAMP_OUT_OF_WINDOW",
-      });
+      rejectAuth(
+        401,
+        "TIMESTAMP_OUT_OF_WINDOW",
+        "Request timestamp is outside the allowed clock skew window."
+      );
       return;
     }
 
@@ -229,10 +243,11 @@ export function requirePlatformAuth(requiredScope?: string) {
           req.method.toUpperCase()
         )
       ) {
-        res.status(401).json({
-          error: "Request HTTP method does not match JWT method claim.",
-          code: "METHOD_MISMATCH",
-        });
+        rejectAuth(
+          401,
+          "METHOD_MISMATCH",
+          "Request HTTP method does not match JWT method claim."
+        );
         return;
       }
     }
@@ -247,10 +262,11 @@ export function requirePlatformAuth(requiredScope?: string) {
           ? resolveClaimPathname(rawPathClaim)
           : null;
       if (!claimedPath || !timingSafeStringEqual(claimedPath, actualPath)) {
-        res.status(401).json({
-          error: "Request path does not match JWT path claim.",
-          code: "PATH_MISMATCH",
-        });
+        rejectAuth(
+          401,
+          "PATH_MISMATCH",
+          "Request path does not match JWT path claim."
+        );
         return;
       }
     }
@@ -264,10 +280,11 @@ export function requirePlatformAuth(requiredScope?: string) {
         typeof rawBodyHashClaim !== "string" ||
         !timingSafeHexEqual(rawBodyHashClaim, actualHash)
       ) {
-        res.status(401).json({
-          error: "Request body SHA-256 digest does not match JWT bodyHash claim.",
-          code: "BODY_HASH_MISMATCH",
-        });
+        rejectAuth(
+          401,
+          "BODY_HASH_MISMATCH",
+          "Request body SHA-256 digest does not match JWT bodyHash claim."
+        );
         return;
       }
     }
@@ -281,11 +298,11 @@ export function requirePlatformAuth(requiredScope?: string) {
     const idempotencyKey = idempotencyHeader || payload.jti;
 
     if (isMutating && !idempotencyHeader) {
-      res.status(400).json({
-        error:
-          "X-Idempotency-Key (or Idempotency-Key) header is required for mutating platform requests.",
-        code: "MISSING_IDEMPOTENCY_KEY",
-      });
+      rejectAuth(
+        400,
+        "MISSING_IDEMPOTENCY_KEY",
+        "X-Idempotency-Key (or Idempotency-Key) header is required for mutating platform requests."
+      );
       return;
     }
 
@@ -305,20 +322,22 @@ export function requirePlatformAuth(requiredScope?: string) {
       !scopes.includes(requiredScope) &&
       !scopes.includes("platform:*")
     ) {
-      res.status(403).json({
-        error: `Insufficient scope. Required: ${requiredScope}`,
-        code: "INSUFFICIENT_SCOPE",
-      });
+      rejectAuth(
+        403,
+        "INSUFFICIENT_SCOPE",
+        `Insufficient scope. Required: ${requiredScope}`
+      );
       return;
     }
 
     // Replay check (unique jti)
     const existingJti = await store.findPlatformEventByJti(payload.jti);
     if (existingJti) {
-      res.status(409).json({
-        error: "Replay detected: this token jti has already been used.",
-        code: "REPLAY_DETECTED",
-      });
+      rejectAuth(
+        409,
+        "REPLAY_DETECTED",
+        "Replay detected: this token jti has already been used."
+      );
       return;
     }
 

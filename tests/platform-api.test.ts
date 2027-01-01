@@ -976,3 +976,160 @@ test("Vercel serverless entry point restores rewritten /api/v1/platform/* URLs a
     server.close();
   }
 });
+
+test("Subscription sync accepts Supabase offset timestamps, status/version/limit aliases, nested entitlement fields, and Enterprise null limits", async () => {
+  resetStoreForTests();
+  clearPlatformKeyCache();
+
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+  process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM = await exportSPKI(publicKey);
+  process.env.PLATFORM_ADMIN_ISSUER = "mailcore-super-admin";
+  process.env.PLATFORM_ADMIN_AUDIENCE = "mailharbor-platform-api";
+  process.env.PLATFORM_API_KEY_ID = "pk_sync_test";
+  process.env.ENTITLEMENT_SIGNING_SECRET = "sync-test-hmac-secret-32-bytes-ok";
+
+  const app = createApiApp();
+  const server: Server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function signPut(path: string, rawBody: string) {
+    const bodyHash = crypto
+      .createHash("sha256")
+      .update(rawBody, "utf8")
+      .digest("hex");
+    return new SignJWT({
+      method: "PUT",
+      path,
+      bodyHash,
+      scope: "platform:subscriptions:write",
+    })
+      .setProtectedHeader({ alg: "EdDSA", kid: "pk_sync_test" })
+      .setIssuer("mailcore-super-admin")
+      .setAudience("mailharbor-platform-api")
+      .setIssuedAt()
+      .setExpirationTime("2m")
+      .setJti(crypto.randomUUID())
+      .sign(privateKey);
+  }
+
+  async function putSub(tenantParam: string, payload: Record<string, unknown>) {
+    const path = `/api/v1/platform/tenants/${tenantParam}/subscription`;
+    const body = JSON.stringify(payload);
+    return fetch(`${baseUrl}${path}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await signPut(path, body)}`,
+        "X-Idempotency-Key": crypto.randomUUID(),
+        "X-Platform-Key-Id": "pk_sync_test",
+      },
+      body,
+    });
+  }
+
+  try {
+    // 1. Unknown tenant returns 404 with actionable TENANT_NOT_FOUND code
+    const missingRes = await putSub("tnt_unlinked_999", {
+      planCode: "starter",
+      status: "active",
+    });
+    assert.equal(missingRes.status, 404);
+    assert.equal(((await missingRes.json()) as { code: string }).code, "TENANT_NOT_FOUND");
+
+    // Seed tenant linked via externalTenantId
+    await store.createTenant({
+      externalTenantId: "tnt_sync_01",
+      name: "Sync Test Corp",
+      slug: "sync-test-corp",
+      accountType: "business",
+      status: "active",
+    });
+
+    // 2. Offset timestamp (+00:00), empty gracePeriodEndsAt, `version` alias, `maxTotalMailboxes`, `pro` -> `professional`, `trialing` -> `active`
+    const res1 = await putSub("tnt_sync_01", {
+      planCode: "pro",
+      status: "trialing",
+      version: 2,
+      maxTotalMailboxes: 30,
+      expiresAt: "2027-12-31T23:59:59+00:00",
+      gracePeriodEndsAt: "",
+    });
+    assert.equal(res1.status, 200);
+    const json1 = (await res1.json()) as {
+      subscription: { planCode: string; status: string; version: number; maxMailboxes: number; expiresAt: string | null };
+    };
+    assert.equal(json1.subscription.planCode, "professional");
+    assert.equal(json1.subscription.status, "active");
+    assert.equal(json1.subscription.version, 2);
+    assert.equal(json1.subscription.maxMailboxes, 30);
+    assert.equal(json1.subscription.expiresAt, "2027-12-31T23:59:59.000Z");
+
+    // 3. Nested entitlement-only planCode, `business_pro` -> `professional`, `past_due` -> `grace_period`, primary + connected limits
+    const res2 = await putSub("tnt_sync_01", {
+      entitlement: {
+        planCode: "business_pro",
+        status: "past_due",
+        version: 3,
+        maxUsers: 12,
+      },
+      maxPrimaryMailboxes: 4,
+      maxConnectedAccounts: 11,
+    });
+    assert.equal(res2.status, 200);
+    const json2 = (await res2.json()) as {
+      subscription: { planCode: string; status: string; version: number; maxUsers: number; maxMailboxes: number };
+    };
+    assert.equal(json2.subscription.planCode, "professional");
+    assert.equal(json2.subscription.status, "grace_period");
+    assert.equal(json2.subscription.version, 3);
+    assert.equal(json2.subscription.maxUsers, 12);
+    assert.equal(json2.subscription.maxMailboxes, 15);
+
+    // 4. Enterprise with null unlimited limits + `cancelled` -> `expired`
+    const res3 = await putSub("tnt_sync_01", {
+      planCode: "enterprise",
+      status: "cancelled",
+      version: 4,
+      maxUsers: null,
+      maxMailboxes: null,
+      maxPrimaryMailboxes: null,
+      maxConnectedAccounts: null,
+      expiresAt: "",
+    });
+    assert.equal(res3.status, 200);
+    const json3 = (await res3.json()) as {
+      subscription: { planCode: string; status: string; version: number; maxUsers: number; maxMailboxes: number; expiresAt: string | null };
+    };
+    assert.equal(json3.subscription.planCode, "enterprise");
+    assert.equal(json3.subscription.status, "expired");
+    assert.equal(json3.subscription.version, 4);
+    assert.equal(json3.subscription.maxUsers, 10000);
+    assert.equal(json3.subscription.maxMailboxes, 10000);
+    assert.equal(json3.subscription.expiresAt, null);
+
+    // 5. Enterprise with only maxPrimaryMailboxes/maxConnectedAccounts set to null still maps to 10000
+    const res4 = await putSub("tnt_sync_01", {
+      planCode: "enterprise",
+      status: "active",
+      version: 5,
+      maxPrimaryMailboxes: null,
+      maxConnectedAccounts: null,
+    });
+    assert.equal(res4.status, 200);
+    const json4 = (await res4.json()) as {
+      subscription: { maxMailboxes: number; status: string; version: number };
+    };
+    assert.equal(json4.subscription.maxMailboxes, 10000);
+    assert.equal(json4.subscription.status, "active");
+    assert.equal(json4.subscription.version, 5);
+  } finally {
+    delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
+    delete process.env.PLATFORM_ADMIN_ISSUER;
+    delete process.env.PLATFORM_ADMIN_AUDIENCE;
+    delete process.env.PLATFORM_API_KEY_ID;
+    delete process.env.ENTITLEMENT_SIGNING_SECRET;
+    server.close();
+  }
+});
