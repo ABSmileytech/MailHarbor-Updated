@@ -1051,3 +1051,102 @@ test("Outbound Mailcore signing auto-detects Ed25519 (EdDSA), RSA (RS256), and E
     else process.env.MAILHARBOR_PRIVATE_KEY_PEM = prevKey;
   }
 });
+
+test("fetchMailcorePlans normalizes nested snake_case arrays, object maps, and reports non-JSON or unrecognized responses clearly", async () => {
+  const prevUrl = process.env.MAILCORE_API_BASE_URL;
+  const prevKey = process.env.MAILHARBOR_PRIVATE_KEY_PEM;
+  const pair = crypto.generateKeyPairSync("ed25519");
+  process.env.MAILHARBOR_PRIVATE_KEY_PEM = pair.privateKey
+    .export({ type: "pkcs8", format: "pem" })
+    .toString();
+
+  let responder: () => { status: number; contentType: string; body: string } = () => ({
+    status: 200,
+    contentType: "application/json",
+    body: "{}",
+  });
+
+  const mockMailcore = createServer((_req, res) => {
+    const out = responder();
+    res.writeHead(out.status, { "Content-Type": out.contentType });
+    res.end(out.body);
+  });
+
+  await new Promise<void>((resolve) => mockMailcore.listen(0, "127.0.0.1", resolve));
+  const addr = mockMailcore.address();
+  assert.ok(addr && typeof addr === "object");
+  process.env.MAILCORE_API_BASE_URL = `http://127.0.0.1:${addr.port}/api/v1/platform`;
+
+  try {
+    // 1. Nested data.plans with snake_case fields & limits object
+    responder = () => ({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        data: {
+          plans: [
+            {
+              plan_code: "starter",
+              display_name: "Starter Plan",
+              price_monthly_ngn: 20000,
+              currency_code: "NGN",
+              billing_interval: "month",
+              limits: { max_mailboxes: 12, max_users: 4 },
+              features: { two_factor_authentication: true },
+            },
+          ],
+        },
+      }),
+    });
+    const snakeRes = await fetchMailcorePlans();
+    assert.equal(snakeRes.ok, true);
+    assert.equal(snakeRes.plans?.[0].planType, "starter");
+    assert.equal(snakeRes.plans?.[0].name, "Starter Plan");
+    assert.equal(snakeRes.plans?.[0].priceMonthlyNgn, 20000);
+    assert.equal(snakeRes.plans?.[0].maxMailboxes, 12);
+    assert.equal(snakeRes.plans?.[0].maxUsers, 4);
+
+    // 2. Keyed object map { plans: { free: {...}, pro: {...} } }
+    responder = () => ({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        plans: {
+          free: { name: "Free", price: 0, max_mailboxes: 4, max_users: 1 },
+          pro: { name: "Pro", price: 45000, currency: "NGN", max_mailboxes: 25, max_users: 10 },
+        },
+      }),
+    });
+    const mapRes = await fetchMailcorePlans();
+    assert.equal(mapRes.ok, true);
+    assert.equal(mapRes.plans?.length, 2);
+    assert.equal(mapRes.plans?.[0].planType, "free");
+    assert.equal(mapRes.plans?.[1].priceMonthlyNgn, 45000);
+
+    // 3. Non-JSON HTML fallback reports clear hint
+    responder = () => ({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: "<!doctype html><html><body>SPA</body></html>",
+    });
+    const htmlRes = await fetchMailcorePlans();
+    assert.equal(htmlRes.ok, false);
+    assert.match(htmlRes.error || "", /non-JSON/i);
+
+    // 4. Unrecognized JSON wrapper reports top-level key names
+    responder = () => ({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ customCatalog: { foo: "bar" } }),
+    });
+    const unknownRes = await fetchMailcorePlans();
+    assert.equal(unknownRes.ok, false);
+    assert.match(unknownRes.error || "", /customCatalog/);
+  } finally {
+    await new Promise<void>((resolve) => mockMailcore.close(() => resolve()));
+    if (prevUrl === undefined) delete process.env.MAILCORE_API_BASE_URL;
+    else process.env.MAILCORE_API_BASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.MAILHARBOR_PRIVATE_KEY_PEM;
+    else process.env.MAILHARBOR_PRIVATE_KEY_PEM = prevKey;
+  }
+});

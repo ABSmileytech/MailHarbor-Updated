@@ -283,13 +283,13 @@ function formatPriceLabel(
     return explicitLabel.trim();
   }
   if (price === null) return "Custom";
-  if (price === 0) return "₦0";
   const currency =
     typeof currencyRaw === "string" && currencyRaw.trim()
       ? currencyRaw.trim().toUpperCase()
       : "NGN";
   const symbol =
     currency === "NGN" ? "₦" : currency === "USD" ? "$" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : `${currency} `;
+  if (price === 0) return `${symbol}0`;
   const interval =
     typeof intervalRaw === "string" && intervalRaw.trim()
       ? intervalRaw.trim().toLowerCase()
@@ -298,31 +298,143 @@ function formatPriceLabel(
   return `${symbol}${price.toLocaleString("en-US")} / ${suffix}`;
 }
 
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function extractRawPlanList(json: unknown): { items: unknown[]; foundContainer: boolean } {
+  if (Array.isArray(json)) {
+    return { items: json, foundContainer: true };
+  }
+  const root = asRecord(json);
+  if (!root) return { items: [], foundContainer: false };
+
+  const arrayCandidates = [
+    root.plans,
+    root.catalog,
+    root.items,
+    root.tiers,
+    root.pricing,
+    root.results,
+    root.data,
+  ];
+  for (const candidate of arrayCandidates) {
+    if (Array.isArray(candidate)) {
+      return { items: candidate, foundContainer: true };
+    }
+  }
+
+  const nestedData = asRecord(root.data);
+  if (nestedData) {
+    for (const candidate of [
+      nestedData.plans,
+      nestedData.catalog,
+      nestedData.items,
+      nestedData.tiers,
+      nestedData.pricing,
+      nestedData.results,
+    ]) {
+      if (Array.isArray(candidate)) {
+        return { items: candidate, foundContainer: true };
+      }
+    }
+  }
+
+  // Handle keyed map shapes such as { plans: { free: {...}, starter: {...} } }
+  for (const candidate of [root.plans, root.catalog, nestedData?.plans, nestedData?.catalog]) {
+    const mapObj = asRecord(candidate);
+    if (!mapObj) continue;
+    const entries = Object.entries(mapObj)
+      .filter(([, value]) => asRecord(value) !== null)
+      .map(([key, value]) => ({
+        planType: key,
+        ...(value as Record<string, unknown>),
+      }));
+    if (entries.length > 0) {
+      return { items: entries, foundContainer: true };
+    }
+  }
+
+  // Handle a single plan object returned directly
+  if (
+    typeof (root.planType ?? root.plan_type ?? root.planCode ?? root.plan_code) === "string"
+  ) {
+    return { items: [root], foundContainer: true };
+  }
+
+  return { items: [], foundContainer: false };
+}
+
 function normalizeMailcorePlan(raw: unknown, index: number): PlanCatalogEntry | null {
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw as Record<string, unknown>;
-  const rawCode = obj.planType ?? obj.planCode ?? obj.code ?? obj.slug ?? obj.id;
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (obj.isActive === false || obj.is_active === false || obj.active === false) {
+    return null;
+  }
+
+  const rawCode =
+    obj.planType ??
+    obj.plan_type ??
+    obj.planCode ??
+    obj.plan_code ??
+    obj.code ??
+    obj.slug ??
+    obj.plan_slug ??
+    obj.tierCode ??
+    obj.tier_code ??
+    obj.key ??
+    obj.id ??
+    obj.plan;
   if (typeof rawCode !== "string" || !rawCode.trim()) return null;
   const planType = rawCode.trim().toLowerCase();
   const name =
-    typeof obj.name === "string" && obj.name.trim()
-      ? obj.name.trim()
-      : typeof obj.displayName === "string" && obj.displayName.trim()
-        ? obj.displayName.trim()
-        : planType.charAt(0).toUpperCase() + planType.slice(1);
+    [obj.name, obj.displayName, obj.display_name, obj.title, obj.label].find(
+      (v): v is string => typeof v === "string" && v.trim().length > 0
+    )?.trim() || planType.charAt(0).toUpperCase() + planType.slice(1);
+
+  const minorUnits =
+    asFiniteNumber(obj.priceKobo) ??
+    asFiniteNumber(obj.price_kobo) ??
+    asFiniteNumber(obj.priceCents) ??
+    asFiniteNumber(obj.price_cents) ??
+    asFiniteNumber(obj.amountCents) ??
+    asFiniteNumber(obj.amount_cents);
 
   const price =
     asFiniteNumber(obj.priceMonthlyNgn) ??
+    asFiniteNumber(obj.price_monthly_ngn) ??
+    asFiniteNumber(obj.monthlyPriceNgn) ??
+    asFiniteNumber(obj.monthly_price_ngn) ??
     asFiniteNumber(obj.priceMonthly) ??
+    asFiniteNumber(obj.price_monthly) ??
     asFiniteNumber(obj.monthlyPrice) ??
-    asFiniteNumber(obj.price);
+    asFiniteNumber(obj.monthly_price) ??
+    asFiniteNumber(obj.priceNgn) ??
+    asFiniteNumber(obj.price_ngn) ??
+    asFiniteNumber(obj.amountNgn) ??
+    asFiniteNumber(obj.amount_ngn) ??
+    asFiniteNumber(obj.price) ??
+    asFiniteNumber(obj.amount) ??
+    (minorUnits !== null ? minorUnits / 100 : null);
 
+  const limits = asRecord(obj.limits);
+  const rawMaxMailboxes =
+    obj.maxMailboxes ??
+    obj.max_mailboxes ??
+    obj.maxTotalMailboxes ??
+    obj.max_total_mailboxes ??
+    limits?.maxMailboxes ??
+    limits?.max_mailboxes ??
+    limits?.maxTotalMailboxes ??
+    limits?.max_total_mailboxes;
   const maxMailboxes =
-    obj.maxMailboxes === null || obj.maxTotalMailboxes === null
-      ? null
-      : (asFiniteNumber(obj.maxMailboxes) ?? asFiniteNumber(obj.maxTotalMailboxes));
-  const maxUsers =
-    obj.maxUsers === null ? null : asFiniteNumber(obj.maxUsers);
+    rawMaxMailboxes === null ? null : asFiniteNumber(rawMaxMailboxes);
+
+  const rawMaxUsers =
+    obj.maxUsers ?? obj.max_users ?? limits?.maxUsers ?? limits?.max_users;
+  const maxUsers = rawMaxUsers === null ? null : asFiniteNumber(rawMaxUsers);
 
   const features = normalizeFeaturesInput(obj.features) ?? [];
   const rawHighlights = Array.isArray(obj.highlights)
@@ -339,23 +451,32 @@ function normalizeMailcorePlan(raw: unknown, index: number): PlanCatalogEntry | 
           maxUsers === null
             ? "Unlimited workspace users"
             : `${maxUsers} workspace user${maxUsers === 1 ? "" : "s"}`,
-          ...(features.includes("two_factor_authentication") || true
-            ? ["Two-factor authentication (TOTP)"]
-            : []),
+          "Two-factor authentication (TOTP)",
         ];
 
   const sortOrder =
-    asFiniteNumber(obj.sortOrder) ?? asFiniteNumber(obj.tier) ?? asFiniteNumber(obj.rank) ?? index;
+    asFiniteNumber(obj.sortOrder) ??
+    asFiniteNumber(obj.sort_order) ??
+    asFiniteNumber(obj.tier) ??
+    asFiniteNumber(obj.rank) ??
+    index;
+
+  const description =
+    [obj.description, obj.summary, obj.tagline].find(
+      (v): v is string => typeof v === "string" && v.trim().length > 0
+    )?.trim() ?? null;
 
   return {
     planType,
     name,
-    description:
-      typeof obj.description === "string" && obj.description.trim()
-        ? obj.description.trim()
-        : null,
+    description,
     priceMonthlyNgn: price,
-    priceLabel: formatPriceLabel(price, obj.currency, obj.billingInterval ?? obj.interval, obj.priceLabel),
+    priceLabel: formatPriceLabel(
+      price,
+      obj.currency ?? obj.currencyCode ?? obj.currency_code,
+      obj.billingInterval ?? obj.billing_interval ?? obj.interval,
+      obj.priceLabel ?? obj.price_label
+    ),
     maxMailboxes,
     maxUsers,
     features,
@@ -415,34 +536,52 @@ export async function fetchMailcorePlans(): Promise<{
       headers,
       signal: controller.signal,
     });
-    const json = (await res.json().catch(() => ({}))) as
-      | unknown[]
-      | { plans?: unknown[]; data?: unknown[]; error?: string; code?: string };
+    const contentType = res.headers.get("content-type") || "";
+    const rawText = await res.text();
+    let json: unknown = null;
+    if (rawText.trim()) {
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        return {
+          ok: false,
+          status: res.ok ? 502 : res.status,
+          code: "INVALID_MAILCORE_RESPONSE",
+          error: `Mailcore /plans returned non-JSON (${contentType || "unknown content-type"}). Confirm MAILCORE_API_BASE_URL points to Mailcore's platform API base URL.`,
+        };
+      }
+    }
     if (!res.ok) {
-      const errObj = Array.isArray(json) ? {} : json;
+      const errObj = asRecord(json) ?? {};
       return {
         ok: false,
         status: res.status,
-        code: errObj.code || "MAILCORE_PLANS_FAILED",
-        error: errObj.error || `Mailcore returned HTTP ${res.status} while fetching plans.`,
+        code: (typeof errObj.code === "string" && errObj.code) || "MAILCORE_PLANS_FAILED",
+        error:
+          (typeof errObj.error === "string" && errObj.error) ||
+          `Mailcore returned HTTP ${res.status} while fetching plans.`,
       };
     }
-    const rawList = Array.isArray(json)
-      ? json
-      : Array.isArray(json.plans)
-        ? json.plans
-        : Array.isArray(json.data)
-          ? json.data
-          : [];
+    const { items: rawList, foundContainer } = extractRawPlanList(json);
     const normalized = rawList
       .map((item, idx) => normalizeMailcorePlan(item, idx))
       .filter((p): p is PlanCatalogEntry => p !== null);
     if (normalized.length === 0) {
+      const rootObj = asRecord(json);
+      const topKeys = rootObj ? Object.keys(rootObj).slice(0, 8) : [];
+      const firstItemObj = asRecord(rawList[0]);
+      const itemKeys = firstItemObj ? Object.keys(firstItemObj).slice(0, 10) : [];
+      let detail = "0 plans returned";
+      if (!foundContainer && topKeys.length > 0) {
+        detail = `unrecognized response keys: ${topKeys.join(", ")}`;
+      } else if (rawList.length > 0 && itemKeys.length > 0) {
+        detail = `${rawList.length} item(s) missing a plan code (keys: ${itemKeys.join(", ")})`;
+      }
       return {
         ok: false,
         status: 502,
         code: "EMPTY_PLAN_CATALOG",
-        error: "Mailcore returned an empty plans catalog.",
+        error: `Mailcore returned an empty plans catalog (${detail}).`,
       };
     }
     return {
