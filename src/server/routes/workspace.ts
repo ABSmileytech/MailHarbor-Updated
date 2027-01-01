@@ -21,15 +21,19 @@ import {
   applyAuthoritativeLicenceToTenant,
 } from "../services/licenceSync.ts";
 import {
+  fetchMailcorePlans,
   fetchMailcoreTenantSnapshot,
   isMailcorePullConfigured,
   requestMailcoreLicenceActivation,
+  requestMailcorePlanChange,
+  sortPlansByTier,
 } from "../services/mailcoreClient.ts";
 import { getPlatformMailerStatus } from "../services/platformMailer.ts";
 import { recordAudit } from "../services/audit.ts";
 import { notifyTenant } from "../services/notifications.ts";
 import type {
   IndependentSyncResult,
+  PlanCatalogEntry,
   PublicMailboxAssignment,
   PublicWorkspaceInvitation,
   PublicWorkspaceMember,
@@ -82,9 +86,294 @@ const activateLicenceSchema = z.object({
     ),
 });
 
-workspaceRouter.get("/plans", (_req, res) => {
-  res.json({ plans: PLAN_CATALOG });
+const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedMailcorePlans: {
+  plans: PlanCatalogEntry[];
+  syncedAt: string;
+} | null = null;
+
+function getDefaultPlansCatalog(): PlanCatalogEntry[] {
+  return sortPlansByTier(
+    PLAN_CATALOG.map((p, idx) => ({
+      ...p,
+      sortOrder: p.sortOrder ?? idx,
+      source: "catalog" as const,
+    }))
+  );
+}
+
+async function resolvePlansCatalog(forceSync = false): Promise<{
+  plans: PlanCatalogEntry[];
+  source: "mailcore" | "catalog";
+  lastSyncedAt: string | null;
+  mailcorePullConfigured: boolean;
+  syncError: string | null;
+}> {
+  const pullConfigured = isMailcorePullConfigured();
+  const isFresh =
+    cachedMailcorePlans !== null &&
+    Date.now() - Date.parse(cachedMailcorePlans.syncedAt) < PLAN_CACHE_TTL_MS;
+
+  if (pullConfigured && (forceSync || !isFresh)) {
+    const fetched = await fetchMailcorePlans();
+    if (fetched.ok && fetched.plans && fetched.plans.length > 0) {
+      cachedMailcorePlans = {
+        plans: fetched.plans,
+        syncedAt: new Date().toISOString(),
+      };
+      return {
+        plans: cachedMailcorePlans.plans,
+        source: "mailcore",
+        lastSyncedAt: cachedMailcorePlans.syncedAt,
+        mailcorePullConfigured: true,
+        syncError: null,
+      };
+    }
+    return {
+      plans: cachedMailcorePlans?.plans ?? getDefaultPlansCatalog(),
+      source: cachedMailcorePlans ? "mailcore" : "catalog",
+      lastSyncedAt: cachedMailcorePlans?.syncedAt ?? null,
+      mailcorePullConfigured: true,
+      syncError: fetched.error || "Could not sync plans from Mailcore.",
+    };
+  }
+
+  return {
+    plans: cachedMailcorePlans?.plans ?? getDefaultPlansCatalog(),
+    source: cachedMailcorePlans ? "mailcore" : "catalog",
+    lastSyncedAt: cachedMailcorePlans?.syncedAt ?? null,
+    mailcorePullConfigured: pullConfigured,
+    syncError: null,
+  };
+}
+
+const changePlanSchema = z.object({
+  targetPlan: z.string().trim().min(1).max(60),
 });
+
+workspaceRouter.get("/plans", async (_req, res, next) => {
+  try {
+    const result = await resolvePlansCatalog(false);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+workspaceRouter.post(
+  "/plans/sync",
+  requireWorkspaceAdmin,
+  async (req, res, next) => {
+    try {
+      const { tenant, user } = req.auth!;
+      const result = await resolvePlansCatalog(true);
+
+      await recordAudit({
+        tenantId: tenant.id,
+        actorUserId: user.id,
+        actorType: "user",
+        action: "workspace.plans_synced",
+        resourceType: "plan_catalog",
+        resourceId: tenant.id,
+        outcome: result.syncError ? "failure" : "success",
+        ipAddress: req.ip || null,
+        metadata: {
+          source: result.source,
+          planCount: result.plans.length,
+        },
+      });
+
+      res.json({
+        ok: !result.syncError,
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+workspaceRouter.post(
+  "/plans/change",
+  requireWorkspaceAdmin,
+  async (req, res, next) => {
+    try {
+      const { tenant, user } = req.auth!;
+      const { targetPlan } = changePlanSchema.parse(req.body);
+      const normalizedTarget = targetPlan.toLowerCase();
+
+      const [{ entitlement: currentEnt }, catalogState] = await Promise.all([
+        getTenantEntitlementAndUsage(tenant.id),
+        resolvePlansCatalog(false),
+      ]);
+
+      const sortedPlans = sortPlansByTier(catalogState.plans);
+      const targetEntry = sortedPlans.find(
+        (p) => p.planType.toLowerCase() === normalizedTarget
+      );
+      if (!targetEntry) {
+        res.status(404).json({
+          error: "Selected plan was not found in the available plan catalog.",
+          code: "PLAN_NOT_FOUND",
+        });
+        return;
+      }
+
+      const currentCode = currentEnt.planType.toLowerCase();
+      if (currentCode === targetEntry.planType.toLowerCase()) {
+        res.status(400).json({
+          error: "Your workspace is already on this plan.",
+          code: "SAME_PLAN",
+        });
+        return;
+      }
+
+      const currentIdx = sortedPlans.findIndex(
+        (p) => p.planType.toLowerCase() === currentCode
+      );
+      const targetIdx = sortedPlans.findIndex(
+        (p) => p.planType.toLowerCase() === targetEntry.planType.toLowerCase()
+      );
+      const action: "upgrade" | "downgrade" =
+        targetIdx > currentIdx ? "upgrade" : "downgrade";
+
+      if (!isMailcorePullConfigured()) {
+        res.status(409).json({
+          error:
+            "Direct plan changes require Mailcore API sync (MAILCORE_API_BASE_URL). Activate a licence key from Mailcore or ask your Mailcore administrator to change your plan.",
+          code: "MAILCORE_NOT_CONFIGURED",
+          action,
+        });
+        return;
+      }
+
+      const canonicalTenantId = tenant.externalTenantId || tenant.id;
+      const mcRes = await requestMailcorePlanChange({
+        canonicalTenantId,
+        internalTenantId: tenant.id,
+        currentPlanCode: currentEnt.planType,
+        targetPlanCode: targetEntry.planType,
+        action,
+      });
+
+      if (!mcRes.ok) {
+        await recordAudit({
+          tenantId: tenant.id,
+          actorUserId: user.id,
+          actorType: "user",
+          action: `workspace.plan_${action}_failed`,
+          resourceType: "subscription_entitlement",
+          resourceId: tenant.id,
+          outcome: "failure",
+          ipAddress: req.ip || null,
+          metadata: {
+            fromPlan: currentEnt.planType,
+            targetPlan: targetEntry.planType,
+            code: mcRes.code,
+          },
+        });
+        res.status(mcRes.status >= 400 && mcRes.status < 600 ? mcRes.status : 502).json({
+          error: mcRes.error || `Could not submit ${action} request to Mailcore.`,
+          code: mcRes.code || "MAILCORE_PLAN_CHANGE_REJECTED",
+        });
+        return;
+      }
+
+      if (mcRes.licence) {
+        const applied = await applyAuthoritativeLicenceToTenant({
+          tenant,
+          input: {
+            licenceKey: mcRes.licence.licenceKey,
+            licenceId: mcRes.licence.licenceId ?? undefined,
+            planCode: mcRes.licence.planCode ?? targetEntry.planType,
+            planType: mcRes.licence.planType ?? targetEntry.planType,
+            status: mcRes.licence.status,
+            maxUsers: mcRes.licence.maxUsers,
+            maxMailboxes: mcRes.licence.maxMailboxes,
+            maxTotalMailboxes: mcRes.licence.maxTotalMailboxes,
+            maxPrimaryMailboxes: mcRes.licence.maxPrimaryMailboxes,
+            maxConnectedAccounts: mcRes.licence.maxConnectedAccounts,
+            maxAttachmentSizeMb: mcRes.licence.maxAttachmentSizeMb,
+            features: mcRes.licence.features,
+            startsAt: mcRes.licence.startsAt,
+            expiresAt: mcRes.licence.expiresAt,
+            renewedAt: mcRes.licence.renewedAt,
+            revokedAt: mcRes.licence.revokedAt,
+            revocationReason: mcRes.licence.revocationReason,
+            version: mcRes.licence.version,
+            sourceVersion: mcRes.licence.sourceVersion,
+            signature: mcRes.licence.signature,
+          },
+          eventType: "subscription.changed",
+          forceReconcile: true,
+        });
+
+        const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+        await recordAudit({
+          tenantId: tenant.id,
+          actorUserId: user.id,
+          actorType: "user",
+          action: `workspace.plan_${action}d`,
+          resourceType: "subscription_entitlement",
+          resourceId: tenant.id,
+          outcome: "success",
+          ipAddress: req.ip || null,
+          metadata: {
+            fromPlan: currentEnt.planType,
+            targetPlan: entitlement.planType,
+          },
+        });
+        await notifyTenant({
+          tenantId: tenant.id,
+          category: "subscription",
+          title: `Plan ${action === "upgrade" ? "upgraded" : "downgraded"}`,
+          message: `Your workspace is now on the ${targetEntry.name} plan.`,
+        });
+
+        res.json({
+          ok: true,
+          applied: true,
+          pending: false,
+          action,
+          checkoutUrl: null,
+          message: `Workspace ${action === "upgrade" ? "upgraded" : "downgraded"} to ${targetEntry.name}.`,
+          licence: applied.licence ? toPublicTenantLicence(applied.licence) : null,
+          entitlement,
+          usage,
+        });
+        return;
+      }
+
+      await recordAudit({
+        tenantId: tenant.id,
+        actorUserId: user.id,
+        actorType: "user",
+        action: `workspace.plan_${action}_requested`,
+        resourceType: "subscription_entitlement",
+        resourceId: tenant.id,
+        outcome: "success",
+        ipAddress: req.ip || null,
+        metadata: {
+          fromPlan: currentEnt.planType,
+          targetPlan: targetEntry.planType,
+        },
+      });
+
+      res.json({
+        ok: true,
+        applied: false,
+        pending: true,
+        action,
+        checkoutUrl: mcRes.checkoutUrl ?? null,
+        message:
+          mcRes.message ||
+          `Your ${action} request to ${targetEntry.name} has been sent to Mailcore.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // Tenant dashboard: read current canonical tenant identity, active licence & sync metadata
 workspaceRouter.get("/licence", requireWorkspaceAdmin, async (req, res, next) => {

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Archive,
   ChevronDown,
+  CreditCard,
   FileEdit,
   FileSignature,
   Folder,
@@ -42,7 +43,8 @@ export type AppView =
   | "profile"
   | "preferences"
   | "security"
-  | "workspace";
+  | "team"
+  | "plans";
 
 interface SidebarProps {
   tenant: PublicTenant;
@@ -403,7 +405,8 @@ export function Sidebar({
               [
                 ["contacts", "Contacts", Users],
                 ["signatures", "Signatures", FileSignature],
-                ["workspace", "Team & Plans", ShieldCheck],
+                ["team", "Team", ShieldCheck],
+                ["plans", "Plans", CreditCard],
                 ["profile", "My Profile", UserCircle],
                 ["preferences", "Preferences", Sliders],
                 ["security", "Security & 2FA", ShieldAlert],

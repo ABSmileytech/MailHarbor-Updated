@@ -10,6 +10,7 @@ import { resetStoreForTests } from "../src/server/db/store.ts";
 import { resetRateLimitsForTests } from "../src/server/security/rateLimit.ts";
 import { clearPlatformKeyCache } from "../src/server/security/platformAuth.ts";
 import { generateTotpCode } from "../src/server/services/totp.ts";
+import { formatMboxEntry } from "../src/server/services/imapService.ts";
 
 interface TestEnv {
   server: Server;
@@ -496,7 +497,7 @@ test("Contacts CRUD, suggestions, CSV import preview/commit, and preferences per
   }
 });
 
-test("TOTP 2FA gates on Free, challenges login, accepts single-use recovery code, and allows disable after downgrade", async () => {
+test("TOTP 2FA works on Free and all tiers, challenges login, accepts single-use recovery code, and allows disable", async () => {
   const env = await startStage2Server();
   try {
     const owner = await registerWorkspace(
@@ -506,20 +507,7 @@ test("TOTP 2FA gates on Free, challenges login, accepts single-use recovery code
       "Sec Co"
     );
 
-    // Gated on Free
-    const gated = await fetch(`${env.baseUrl}/api/2fa/setup`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${owner.sessionToken}` },
-    });
-    assert.equal(gated.status, 403);
-
-    // Upgrade to Starter
-    await env.upgradePlan(owner.tenant.id, "starter", {
-      maxUsers: 1,
-      maxMailboxes: 5,
-      sourceVersion: 2,
-    });
-
+    // Available immediately on Free tier (returns QR code + manual authentication key)
     const setupRes = await fetch(`${env.baseUrl}/api/2fa/setup`, {
       method: "POST",
       headers: { Authorization: `Bearer ${owner.sessionToken}` },
@@ -880,6 +868,86 @@ test("Business workspace invitations, RBAC, mailbox assignments, and credential 
       headers: { Authorization: `Bearer ${member.sessionToken}` },
     });
     assert.equal(afterRemoval.status, 401);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("Contacts CSV export neutralizes formulas, mbox formatter escapes From lines, and plans sync/change endpoints enforce configuration", async () => {
+  const env = await startStage2Server();
+  try {
+    const owner = await registerWorkspace(
+      env.baseUrl,
+      "export@company.example",
+      "Export Owner",
+      "Export Co"
+    );
+
+    const addRes = await fetch(`${env.baseUrl}/api/contacts`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${owner.sessionToken}`,
+      },
+      body: JSON.stringify({
+        firstName: "=CMD('calc')",
+        lastName: "Tester",
+        emailAddress: "csv-test@example.com",
+        company: "Acme, Inc.",
+        notes: "Quoted \"note\"",
+        isFavorite: true,
+      }),
+    });
+    assert.equal(addRes.status, 201);
+
+    const exportRes = await fetch(`${env.baseUrl}/api/contacts/export`, {
+      headers: { Authorization: `Bearer ${owner.sessionToken}` },
+    });
+    assert.equal(exportRes.status, 200);
+    assert.ok((exportRes.headers.get("content-type") || "").includes("text/csv"));
+    assert.equal(exportRes.headers.get("x-content-type-options"), "nosniff");
+    const csv = await exportRes.text();
+    assert.ok(csv.startsWith("first_name,last_name,email,phone,company,job_title,notes,group,favorite"));
+    assert.ok(csv.includes("\"'=CMD('calc')\""));
+    assert.ok(csv.includes("\"csv-test@example.com\""));
+    assert.ok(csv.includes("\"Quoted \"\"note\"\"\""));
+
+    // Verify mboxrd formatting & CRLF header sanitization
+    const mbox = formatMboxEntry(
+      "Subject: Hello\n\nFrom the desk of Ada\n>From earlier\nLine 3",
+      "ada@example.com\r\nBcc: evil@example.com",
+      "2027-01-01T12:00:00.000Z"
+    );
+    const firstLine = mbox.split("\r\n")[0];
+    assert.ok(firstLine.startsWith("From ada@example.comBcc:evil@example.com "));
+    assert.ok(mbox.includes("\r\n>From the desk of Ada\r\n"));
+    assert.ok(mbox.includes("\r\n>>From earlier\r\n"));
+
+    // Plans endpoint returns sorted catalog with sync metadata
+    const plansRes = await fetch(`${env.baseUrl}/api/workspace/plans`, {
+      headers: { Authorization: `Bearer ${owner.sessionToken}` },
+    });
+    assert.equal(plansRes.status, 200);
+    const plansJson = (await plansRes.json()) as {
+      plans: Array<{ planType: string }>;
+      source: string;
+    };
+    assert.ok(plansJson.plans.length >= 4);
+    assert.equal(plansJson.plans[0].planType, "free");
+
+    // Plan change fails clearly when Mailcore pull API is not configured (never fakes unpaid upgrade)
+    const changeRes = await fetch(`${env.baseUrl}/api/workspace/plans/change`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${owner.sessionToken}`,
+      },
+      body: JSON.stringify({ targetPlan: "starter" }),
+    });
+    assert.equal(changeRes.status, 409);
+    const changeJson = (await changeRes.json()) as { code: string; action: string };
+    assert.equal(changeJson.code, "MAILCORE_NOT_CONFIGURED");
+    assert.equal(changeJson.action, "upgrade");
   } finally {
     env.cleanup();
   }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Menu, Plus, Trash2 } from "lucide-react";
-import { apiRequest, ApiError, setSessionToken } from "./lib/api";
+import { apiDownload, apiRequest, ApiError, setSessionToken } from "./lib/api";
 import { formatFullDate } from "./lib/sanitize";
 import type {
   MessageDetail,
@@ -32,6 +32,7 @@ import { ContactsView } from "./components/ContactsView";
 import { PreferencesView } from "./components/PreferencesView";
 import { SecurityView } from "./components/SecurityView";
 import { WorkspaceView } from "./components/WorkspaceView";
+import { PlansView } from "./components/PlansView";
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -77,6 +78,7 @@ export default function App() {
     null
   );
   const [connectOpen, setConnectOpen] = useState(false);
+  const [exportingMbox, setExportingMbox] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   // Sync Tailwind v4 class-based dark mode with persisted user preference
@@ -449,6 +451,36 @@ export default function App() {
     }
   };
 
+  const handleExportMbox = async () => {
+    if (!activeMailboxId) return;
+    setExportingMbox(true);
+    try {
+      const params = new URLSearchParams({ folder: activeFolderPath });
+      const stamp = new Date().toISOString().slice(0, 10);
+      const { headers } = await apiDownload(
+        `/api/messages/${encodeURIComponent(activeMailboxId)}/export.mbox?${params.toString()}`,
+        `mailharbor-${stamp}.mbox`
+      );
+      const exported = headers.get("x-export-message-count");
+      const truncated = headers.get("x-export-truncated") === "true";
+      if (exported) {
+        showToast(
+          truncated
+            ? `Exported most recent ${exported} messages as .mbox.`
+            : `Exported ${exported} message${exported === "1" ? "" : "s"} as .mbox.`
+        );
+      } else {
+        showToast("Emails exported as .mbox.");
+      }
+    } catch (err) {
+      showToast(
+        err instanceof ApiError ? err.message : "Could not export emails as .mbox."
+      );
+    } finally {
+      setExportingMbox(false);
+    }
+  };
+
   const handleReplyCompose = (
     mode: "reply" | "reply_all" | "forward",
     msg: MessageDetail
@@ -533,7 +565,11 @@ export default function App() {
               : "Settings"
             : activeView === "drafts"
               ? "Drafts"
-              : activeFolderName}
+              : activeView === "team"
+                ? "Team"
+                : activeView === "plans"
+                  ? "Plans"
+                  : activeFolderName}
         </span>
         {sessionScope === "user" ? (
           <button
@@ -611,7 +647,7 @@ export default function App() {
               mailboxes={mailboxes}
               entitlement={entitlement}
               onSignaturesChanged={setSignatures}
-              onViewPlans={() => setActiveView("workspace")}
+              onViewPlans={() => setActiveView("plans")}
               onNotify={showToast}
             />
           ) : activeView === "contacts" ? (
@@ -632,7 +668,7 @@ export default function App() {
                   bodyHtml: "",
                 })
               }
-              onViewPlans={() => setActiveView("workspace")}
+              onViewPlans={() => setActiveView("plans")}
               onNotify={showToast}
             />
           ) : activeView === "preferences" ? (
@@ -643,17 +679,21 @@ export default function App() {
               onNotify={showToast}
             />
           ) : activeView === "security" ? (
-            <SecurityView
-              entitlement={entitlement}
-              onViewPlans={() => setActiveView("workspace")}
-              onNotify={showToast}
-            />
-          ) : activeView === "workspace" ? (
+            <SecurityView onNotify={showToast} />
+          ) : activeView === "team" ? (
             <WorkspaceView
-              tenant={tenant}
               currentUserId={user.id}
               currentRole={user.role || "member"}
               mailboxes={mailboxes}
+              entitlement={entitlement}
+              usage={usage}
+              onViewPlans={() => setActiveView("plans")}
+              onNotify={showToast}
+            />
+          ) : activeView === "plans" ? (
+            <PlansView
+              tenant={tenant}
+              currentRole={user.role || "member"}
               entitlement={entitlement}
               usage={usage}
               onEntitlementUpdated={(payload) => {
@@ -835,6 +875,7 @@ export default function App() {
                   pageSize={pageSize}
                   total={totalMessages}
                   hasMore={hasMore}
+                  exporting={exportingMbox}
                   onSearchChange={setSearchQuery}
                   onSearchSubmit={() => {
                     if (activeMailboxId) {
@@ -861,6 +902,9 @@ export default function App() {
                         page,
                       });
                     }
+                  }}
+                  onExportMbox={() => {
+                    void handleExportMbox();
                   }}
                   onSelectMessage={handleSelectMessage}
                   onToggleStar={handleToggleStar}

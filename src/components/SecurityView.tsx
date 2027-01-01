@@ -1,12 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { ShieldCheck, KeyRound, Copy, RefreshCw, ShieldOff } from "lucide-react";
 import { apiRequest, ApiError } from "../lib/api";
-import type { PublicEntitlement, PublicTwoFactorStatus } from "../shared/types";
-import { UpgradeBanner } from "./UpgradeBanner";
+import type { PublicTwoFactorStatus } from "../shared/types";
 
 interface SecurityViewProps {
-  entitlement: PublicEntitlement | null;
-  onViewPlans: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -18,17 +15,15 @@ interface SessionItem {
   isCurrent: boolean;
 }
 
-export function SecurityView({
-  entitlement,
-  onViewPlans,
-  onNotify,
-}: SecurityViewProps) {
+export function SecurityView({ onNotify }: SecurityViewProps) {
   const [status, setStatus] = useState<PublicTwoFactorStatus | null>(null);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [setupData, setSetupData] = useState<{
     secret: string;
+    otpAuthUri?: string;
     qrCodeDataUrl: string;
   } | null>(null);
+  const [setupMethod, setSetupMethod] = useState<"qr" | "key">("qr");
   const [verifyCode, setVerifyCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [stepUpPassword, setStepUpPassword] = useState("");
@@ -37,8 +32,6 @@ export function SecurityView({
   const [showRegen, setShowRegen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const can2fa = Boolean(entitlement?.features.includes("two_factor_authentication"));
 
   const load = async () => {
     try {
@@ -65,9 +58,11 @@ export function SecurityView({
     try {
       const res = await apiRequest<{
         secret: string;
+        otpAuthUri?: string;
         qrCodeDataUrl: string;
       }>("/api/2fa/setup", { method: "POST" });
       setSetupData(res);
+      setSetupMethod("qr");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not start 2FA setup.");
     } finally {
@@ -167,20 +162,10 @@ export function SecurityView({
             Security & Two-Factor Authentication
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Protect your workspace account with a TOTP authenticator app and
-            single-use backup recovery codes.
-          </p>
+          Available on every plan from Free to Enterprise. Protect your account
+          with a TOTP authenticator app and single-use backup recovery codes.
+        </p>
         </div>
-
-        {!can2fa && !status?.enabled && (
-          <UpgradeBanner
-            title="Two-factor authentication (TOTP)"
-            description="Require a time-based verification code from Google Authenticator, Authy, or 1Password when signing in."
-            requiredPlan="Starter"
-            currentPlan={entitlement?.planType}
-            onViewPlans={onViewPlans}
-          />
-        )}
 
         {error && (
           <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
@@ -216,12 +201,12 @@ export function SecurityView({
             {!status?.enabled ? (
               <button
                 type="button"
-                disabled={busy || !can2fa}
+                disabled={busy}
                 onClick={startSetup}
                 className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                Enable 2FA
+                {setupData ? "Generate new key" : "Enable 2FA"}
               </button>
             ) : (
               <div className="flex items-center gap-2">
@@ -256,21 +241,62 @@ export function SecurityView({
               onSubmit={confirmEnable}
               className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-4"
             >
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSetupMethod("qr")}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    setupMethod === "qr"
+                      ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  }`}
+                >
+                  Scan QR code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupMethod("key")}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    setupMethod === "key"
+                      ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  }`}
+                >
+                  Authentication key
+                </button>
+              </div>
+
               <div className="flex flex-col sm:flex-row gap-5 items-start">
-                <img
-                  src={setupData.qrCodeDataUrl}
-                  alt="2FA QR Code"
-                  className="w-40 h-40 rounded-lg border border-slate-200 bg-white p-1"
-                />
-                <div className="space-y-3 flex-1">
+                {setupMethod === "qr" && (
+                  <img
+                    src={setupData.qrCodeDataUrl}
+                    alt="2FA QR Code"
+                    className="w-40 h-40 rounded-lg border border-slate-200 bg-white p-1 shrink-0"
+                  />
+                )}
+                <div className="space-y-3 flex-1 min-w-0">
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Scan this QR code with your authenticator app, or enter the
-                    setup key manually:
+                    {setupMethod === "qr"
+                      ? "Scan this QR code with Google Authenticator, Authy, 1Password, or Microsoft Authenticator. You can also copy the authentication key below."
+                      : "Enter this authentication key manually into your authenticator app (Time-based / TOTP, 6 digits, 30 seconds)."}
                   </p>
-                  <code className="block px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-950 font-mono text-xs break-all select-all text-slate-800 dark:text-slate-200">
-                    {setupData.secret}
-                  </code>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-stretch gap-2">
+                    <code className="flex-1 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-950 font-mono text-xs break-all select-all text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800">
+                      {setupData.secret}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(setupData.secret);
+                        onNotify("Authentication key copied.");
+                      }}
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copy key
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
                     <input
                       type="text"
                       required

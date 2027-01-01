@@ -90,3 +90,53 @@ export function buildAttachmentUrl(
     `/api/messages/${encodeURIComponent(accountId)}/${uid}/attachments/${encodeURIComponent(attachmentId)}?${params.toString()}`
   );
 }
+
+export async function apiDownload(
+  path: string,
+  fallbackFilename: string
+): Promise<{ filename: string; headers: Headers }> {
+  const headers = new Headers();
+  headers.set("X-Requested-With", "XMLHttpRequest");
+  if (memorySessionToken) {
+    headers.set("Authorization", `Bearer ${memorySessionToken}`);
+  }
+
+  const response = await fetch(resolveApiUrl(path), {
+    method: "GET",
+    headers,
+    credentials: "include",
+  });
+
+  if (!response.ok) {
+    const contentType = response.headers.get("content-type") || "";
+    const isJson = contentType.includes("application/json");
+    const errObj = (isJson ? await response.json().catch(() => ({})) : {}) as {
+      error?: string;
+      code?: string;
+    };
+    throw new ApiError(
+      errObj.error || `Export failed with status ${response.status}`,
+      response.status,
+      errObj.code || "EXPORT_FAILED"
+    );
+  }
+
+  const disposition = response.headers.get("content-disposition") || "";
+  const match = disposition.match(/filename="([^"]+)"/i);
+  const filename = match?.[1] || fallbackFilename;
+
+  const blob = await response.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  }
+
+  return { filename, headers: response.headers };
+}

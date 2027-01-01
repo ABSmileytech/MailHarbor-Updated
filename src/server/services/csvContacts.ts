@@ -30,6 +30,51 @@ export function generateContactsCsvTemplate(): string {
   return `${header}\n${sample}\n`;
 }
 
+export interface ExportableContact {
+  firstName: string;
+  lastName: string;
+  emailAddress: string;
+  phoneNumber: string;
+  company: string;
+  jobTitle: string;
+  notes: string;
+  groupId: string | null;
+  isFavorite: boolean;
+}
+
+function escapeCsvCell(raw: string): string {
+  const str = String(raw ?? "");
+  // Prevent spreadsheet formula injection (CWE-1236) while keeping readable values.
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Generates an RFC-4180 CSV export using the same headers accepted by CSV import.
+ */
+export function generateContactsCsvExport(
+  contacts: ExportableContact[],
+  groupMap: Map<string, string>
+): string {
+  const lines: string[] = [CONTACT_CSV_HEADERS.join(",")];
+  for (const c of contacts) {
+    const groupName = c.groupId ? (groupMap.get(c.groupId) ?? "") : "";
+    const row = [
+      c.firstName,
+      c.lastName,
+      c.emailAddress,
+      c.phoneNumber,
+      c.company,
+      c.jobTitle,
+      c.notes,
+      groupName,
+      c.isFavorite ? "true" : "false",
+    ].map(escapeCsvCell);
+    lines.push(row.join(","));
+  }
+  return `${lines.join("\r\n")}\r\n`;
+}
+
 /**
  * Parses an RFC-4180 CSV string into rows of string arrays.
  */

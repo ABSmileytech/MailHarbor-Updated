@@ -6,6 +6,7 @@ import { requireAuth, requireUserScope } from "../middleware/auth.ts";
 import { assertFeatureEntitled } from "../services/entitlement.ts";
 import {
   buildContactImportPreview,
+  generateContactsCsvExport,
   generateContactsCsvTemplate,
 } from "../services/csvContacts.ts";
 import { recordAudit } from "../services/audit.ts";
@@ -194,11 +195,50 @@ contactsRouter.delete("/groups/:groupId", async (req, res, next) => {
 contactsRouter.get("/import/template", (_req, res) => {
   const csv = generateContactsCsvTemplate();
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader(
     "Content-Disposition",
     'attachment; filename="mailharbor-contacts-template.csv"'
   );
   res.send(csv);
+});
+
+contactsRouter.get("/export", async (req, res, next) => {
+  try {
+    const { tenant, user } = req.auth!;
+    const search = typeof req.query.search === "string" ? req.query.search : undefined;
+    const groupId = typeof req.query.groupId === "string" ? req.query.groupId : undefined;
+    const favoriteOnly = req.query.favorite === "true";
+
+    const [groups, rows] = await Promise.all([
+      store.listContactGroups(tenant.id, user.id),
+      store.listContacts(tenant.id, user.id, { search, groupId, favoriteOnly }),
+    ]);
+    const groupMap = new Map(groups.map((g) => [g.id, g.name]));
+    const csv = generateContactsCsvExport(rows, groupMap);
+    const stamp = new Date().toISOString().slice(0, 10);
+
+    await recordAudit({
+      tenantId: tenant.id,
+      actorUserId: user.id,
+      actorType: "user",
+      action: "contacts.exported",
+      resourceType: "contact",
+      outcome: "success",
+      ipAddress: req.ip || null,
+      metadata: { count: rows.length },
+    });
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="mailharbor-contacts-${stamp}.csv"`
+    );
+    res.send(csv);
+  } catch (err) {
+    next(err);
+  }
 });
 
 contactsRouter.post(

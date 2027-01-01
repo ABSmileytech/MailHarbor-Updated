@@ -7,6 +7,7 @@ import { requireAuth, requireMailboxPermission } from "../middleware/auth.ts";
 import {
   archiveMessage,
   deleteMessage,
+  exportFolderToMbox,
   fetchMessageDetail,
   listFolderMessages,
   moveMessage,
@@ -83,6 +84,58 @@ messagesRouter.get("/:accountId", async (req, res, next) => {
       unreadOnly,
     });
     res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+messagesRouter.get("/:accountId/export.mbox", async (req, res, next) => {
+  try {
+    const { tenant, user } = req.auth!;
+    const { accountId } = req.params;
+    if (!(await requireMailboxPermission(req, res, accountId, "canRead"))) return;
+    const account = await store.findEmailAccount(tenant.id, accountId);
+    if (!account) {
+      res.status(404).json({ error: "Email account not found.", code: "NOT_FOUND" });
+      return;
+    }
+
+    const folderPath = String(req.query.folder || "INBOX").trim() || "INBOX";
+    const result = await exportFolderToMbox(tenant.id, accountId, folderPath, 500);
+
+    const safeAccount = sanitizeDownloadFilename(account.emailAddress.replace(/@/g, "_at_"));
+    const safeFolder = sanitizeDownloadFilename(folderPath.replace(/[\\/]+/g, "_"));
+    const stamp = new Date().toISOString().slice(0, 10);
+    const filename = `${safeAccount}-${safeFolder}-${stamp}.mbox`;
+
+    await recordAudit({
+      tenantId: tenant.id,
+      actorUserId: user.id,
+      actorType: "user",
+      action: "messages.exported_mbox",
+      resourceType: "email_account",
+      resourceId: accountId,
+      outcome: "success",
+      ipAddress: req.ip || null,
+      metadata: {
+        folder: folderPath,
+        exportedCount: result.exportedCount,
+        totalCount: result.totalCount,
+        truncated: result.truncated,
+      },
+    });
+
+    res.setHeader("Content-Type", "application/mbox; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Export-Message-Count", String(result.exportedCount));
+    res.setHeader("X-Export-Total-Count", String(result.totalCount));
+    res.setHeader("X-Export-Truncated", result.truncated ? "true" : "false");
+    res.setHeader(
+      "Access-Control-Expose-Headers",
+      "Content-Disposition, X-Export-Message-Count, X-Export-Total-Count, X-Export-Truncated"
+    );
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.send(result.mbox);
   } catch (err) {
     next(err);
   }

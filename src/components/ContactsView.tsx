@@ -11,7 +11,7 @@ import {
   Edit3,
   Mail,
 } from "lucide-react";
-import { apiRequest, ApiError, resolveApiUrl } from "../lib/api";
+import { apiDownload, apiRequest, ApiError, resolveApiUrl } from "../lib/api";
 import type {
   ContactImportPreviewRow,
   PublicContact,
@@ -66,6 +66,7 @@ export function ContactsView({
   const [importPreview, setImportPreview] = useState<ImportPreviewPayload | null>(null);
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
@@ -234,6 +235,30 @@ export function ContactsView({
     }
   };
 
+  const handleExportContacts = async () => {
+    setExporting(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set("search", search.trim());
+      if (activeGroupId) params.set("groupId", activeGroupId);
+      if (favoriteOnly) params.set("favorite", "true");
+      const query = params.toString();
+      const stamp = new Date().toISOString().slice(0, 10);
+      await apiDownload(
+        `/api/contacts/export${query ? `?${query}` : ""}`,
+        `mailharbor-contacts-${stamp}.csv`
+      );
+      onNotify("Contacts exported as CSV.");
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : "Could not export contacts."
+      );
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="flex-1 overflow-y-auto bg-slate-50 dark:bg-slate-950 p-6 lg:p-8">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -248,6 +273,15 @@ export function ContactsView({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={exporting || contacts.length === 0}
+              onClick={handleExportContacts}
+              className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {exporting ? "Exporting..." : "Export CSV"}
+            </button>
             <a
               href={resolveApiUrl("/api/contacts/import/template")}
               download="mailharbor-contacts-template.csv"

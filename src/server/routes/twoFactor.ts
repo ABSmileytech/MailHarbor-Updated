@@ -8,7 +8,6 @@ import {
   hashToken,
   verifyPassword,
 } from "../security/crypto.ts";
-import { assertFeatureEntitled } from "../services/entitlement.ts";
 import {
   buildOtpAuthUri,
   generateQrCodeDataUrl,
@@ -57,11 +56,6 @@ twoFactorRouter.get("/status", async (req, res, next) => {
 twoFactorRouter.post("/setup", async (req, res, next) => {
   try {
     const { tenant, user } = req.auth!;
-    await assertFeatureEntitled(
-      tenant.id,
-      "two_factor_authentication",
-      "Two-factor authentication requires the Starter plan or higher."
-    );
 
     const secret = generateTotpSecret();
     const encrypted = encryptSecret(secret);
@@ -97,11 +91,6 @@ twoFactorRouter.post("/setup", async (req, res, next) => {
 twoFactorRouter.post("/enable", async (req, res, next) => {
   try {
     const { tenant, user } = req.auth!;
-    await assertFeatureEntitled(
-      tenant.id,
-      "two_factor_authentication",
-      "Two-factor authentication requires the Starter plan or higher."
-    );
 
     const { code } = codeSchema.parse(req.body);
     const record = await store.findTwoFactorAuth(user.id);

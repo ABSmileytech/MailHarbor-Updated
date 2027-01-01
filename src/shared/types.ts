@@ -508,10 +508,13 @@ export interface PublicMailboxAssignment {
 export interface PlanCatalogEntry {
   planType: string;
   name: string;
+  description?: string | null;
   priceMonthlyNgn: number | null;
   priceLabel: string;
   maxMailboxes: number | null;
   maxUsers: number | null;
-  features: EntitlementFeature[];
+  features: string[];
   highlights: string[];
+  sortOrder?: number;
+  source?: "mailcore" | "catalog";
 }

@@ -728,3 +728,83 @@ export async function appendSentMessage(
     // Non-fatal if the server automatically saves sent mail or disallows APPEND
   }
 }
+
+export function formatMboxEntry(
+  rawSource: Buffer | string,
+  senderAddress?: string | null,
+  internalDate?: Date | string | null
+): string {
+  const safeSender =
+    (senderAddress || "")
+      .replace(/[\r\n\s<>]+/g, "")
+      .slice(0, 200) || "MAILER-DAEMON";
+  const parsedDate =
+    internalDate instanceof Date
+      ? internalDate
+      : internalDate
+        ? new Date(internalDate)
+        : new Date();
+  const validDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+  const asctime = validDate.toUTCString().replace(/,/g, "");
+  // Convert UTC string ("Fri 01 Jan 2027 00:00:00 GMT") to RFC 4155 ctime format ("Fri Jan  1 00:00:00 2027")
+  const match = asctime.match(/^(\w{3})\s+(\d{1,2})\s+(\w{3})\s+(\d{4})\s+(\d{2}:\d{2}:\d{2})/);
+  const day = match ? match[2].padStart(2, " ") : " 1";
+  const envelopeDate = match
+    ? `${match[1]} ${match[3]} ${day} ${match[5]} ${match[4]}`
+    : "Thu Jan  1 00:00:00 1970";
+
+  const bodyText = Buffer.isBuffer(rawSource)
+    ? rawSource.toString("utf8")
+    : String(rawSource || "");
+  // mboxrd quoting prevents embedded "From " lines from splitting messages on import
+  const normalized = bodyText.replace(/\r?\n/g, "\r\n").replace(/^(>*From )/gm, ">$1");
+  const trailing = normalized.endsWith("\r\n") ? "\r\n" : "\r\n\r\n";
+  return `From ${safeSender} ${envelopeDate}\r\n${normalized}${trailing}`;
+}
+
+export async function exportFolderToMbox(
+  tenantId: string,
+  accountId: string,
+  folderPath: string,
+  maxMessages = 500
+): Promise<{ mbox: string; exportedCount: number; totalCount: number; truncated: boolean }> {
+  const safeCap = Math.min(Math.max(1, maxMessages), 1000);
+  return withImapClient(tenantId, accountId, async (client) => {
+    const lock = await client.getMailboxLock(folderPath);
+    try {
+      const searchResult = await client.search({ all: true }, { uid: true });
+      const allUids = Array.isArray(searchResult) ? searchResult : [];
+      const totalCount = allUids.length;
+      if (totalCount === 0) {
+        return { mbox: "", exportedCount: 0, totalCount: 0, truncated: false };
+      }
+
+      const selectedUids =
+        totalCount > safeCap ? allUids.slice(totalCount - safeCap) : allUids;
+      const truncated = totalCount > safeCap;
+
+      const chunks: string[] = [];
+      let exportedCount = 0;
+
+      for await (const msg of client.fetch(
+        selectedUids,
+        { uid: true, source: true, envelope: true, internalDate: true },
+        { uid: true }
+      )) {
+        if (!msg.source) continue;
+        const sender = msg.envelope?.from?.[0]?.address || "MAILER-DAEMON";
+        chunks.push(formatMboxEntry(msg.source, sender, msg.internalDate));
+        exportedCount += 1;
+      }
+
+      return {
+        mbox: chunks.join(""),
+        exportedCount,
+        totalCount,
+        truncated,
+      };
+    } finally {
+      lock.release();
+    }
+  });
+}

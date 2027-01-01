@@ -36,13 +36,13 @@ const FREE_FEATURES: EntitlementFeature[] = [
   "custom_signatures",
   "contacts_management",
   "advanced_preferences",
+  "two_factor_authentication",
 ];
 
 const STARTER_FEATURES: EntitlementFeature[] = [
   ...FREE_FEATURES,
   "contact_import",
   "multiple_signatures",
-  "two_factor_authentication",
 ];
 
 const PROFESSIONAL_FEATURES: EntitlementFeature[] = [
@@ -77,6 +77,7 @@ export const PLAN_CATALOG: PlanCatalogEntry[] = [
     highlights: [
       `Up to ${config.defaultFreePlan.maxMailboxes} connected mailboxes`,
       "1 workspace user",
+      "Two-factor authentication (TOTP)",
       "Profile, single signature, contacts & dark mode",
     ],
   },

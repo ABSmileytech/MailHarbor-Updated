@@ -102,6 +102,7 @@ export const config = {
       "custom_signatures",
       "contacts_management",
       "advanced_preferences",
+      "two_factor_authentication",
     ],
   },
   entitlementGracePeriodMs: 7 * 24 * 60 * 60 * 1000, // 7 days grace period during admin API outage

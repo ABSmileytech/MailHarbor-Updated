@@ -2,6 +2,7 @@ import React from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  Download,
   Paperclip,
   RefreshCw,
   Search,
@@ -22,10 +23,12 @@ interface MessageListProps {
   pageSize: number;
   total: number;
   hasMore: boolean;
+  exporting?: boolean;
   onSearchChange: (q: string) => void;
   onSearchSubmit: () => void;
   onToggleUnreadOnly: () => void;
   onRefresh: () => void;
+  onExportMbox?: () => void;
   onSelectMessage: (msg: MessageSummary) => void;
   onToggleStar: (msg: MessageSummary) => void;
   onPageChange: (nextPage: number) => void;
@@ -43,10 +46,12 @@ export function MessageList({
   pageSize,
   total,
   hasMore,
+  exporting,
   onSearchChange,
   onSearchSubmit,
   onToggleUnreadOnly,
   onRefresh,
+  onExportMbox,
   onSelectMessage,
   onToggleStar,
   onPageChange,
@@ -91,6 +96,19 @@ export function MessageList({
             >
               <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
             </button>
+            {onExportMbox && (
+              <button
+                type="button"
+                onClick={onExportMbox}
+                disabled={exporting || total === 0}
+                title="Export emails as .mbox"
+                aria-label="Export emails as .mbox"
+                className="px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {exporting ? "Exporting..." : ".mbox"}
+              </button>
+            )}
           </div>
         </div>
 
