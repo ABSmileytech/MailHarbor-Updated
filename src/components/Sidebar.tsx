@@ -33,6 +33,7 @@ import type {
 import { resolveApiUrl } from "../lib/api";
 import { Avatar } from "./Avatar";
 import { NotificationsBell } from "./NotificationsBell";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 export type AppView =
   | "mail"
@@ -439,6 +440,7 @@ export function Sidebar({
             </span>
           </div>
         )}
+        <PWAInstallButton variant="sidebar" />
         <button
           type="button"
           onClick={() => {

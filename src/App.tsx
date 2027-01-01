@@ -33,6 +33,8 @@ import { PreferencesView } from "./components/PreferencesView";
 import { SecurityView } from "./components/SecurityView";
 import { WorkspaceView } from "./components/WorkspaceView";
 import { PlansView } from "./components/PlansView";
+import { PWAInstallButton } from "./components/PWAInstallButton";
+import { OfflineIndicator } from "./components/OfflineIndicator";
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -540,7 +542,12 @@ export default function App() {
   }
 
   if (!user || !tenant) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <>
+        <AuthScreen onAuthenticated={handleAuthenticated} />
+        <OfflineIndicator />
+      </>
+    );
   }
 
   const activeFolderObj = folders.find((f) => f.path === activeFolderPath);
@@ -571,18 +578,19 @@ export default function App() {
                   ? "Plans"
                   : activeFolderName}
         </span>
-        {sessionScope === "user" ? (
-          <button
-            type="button"
-            onClick={() => setConnectOpen(true)}
-            aria-label="Connect email account"
-            className="p-1.5 rounded-md text-blue-700 hover:bg-blue-50"
-          >
-            <Plus className="w-5 h-5" />
-          </button>
-        ) : (
-          <span className="w-8" aria-hidden="true" />
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <PWAInstallButton variant="compact" />
+          {sessionScope === "user" ? (
+            <button
+              type="button"
+              onClick={() => setConnectOpen(true)}
+              aria-label="Connect email account"
+              className="p-1.5 rounded-md text-blue-700 hover:bg-blue-50"
+            >
+              <Plus className="w-5 h-5" />
+            </button>
+          ) : null}
+        </div>
       </header>
 
       <div className="flex-1 flex min-h-0">
@@ -998,6 +1006,7 @@ export default function App() {
           {toast}
         </div>
       )}
+      <OfflineIndicator />
     </div>
   );
 }

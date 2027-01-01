@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { ArrowRight, CheckCircle2, Mail, ShieldCheck } from "lucide-react";
 import { apiRequest, ApiError, setSessionToken } from "../lib/api";
 import { PasswordInput } from "./PasswordInput";
+import { PWAInstallButton } from "./PWAInstallButton";
 import type {
   PublicEntitlement,
   PublicTenant,
@@ -368,22 +369,28 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           </div>
         </div>
 
-        <p className="text-xs text-slate-500">
-          Free starter workspace includes 1 primary user and up to 4 connected
-          email accounts.
-        </p>
+        <div className="space-y-3">
+          <PWAInstallButton variant="banner" />
+          <p className="text-xs text-slate-500">
+            Free starter workspace includes 1 primary user and up to 4 connected
+            email accounts.
+          </p>
+        </div>
       </div>
 
       {/* Right Auth Form Panel */}
       <div className="lg:col-span-7 flex items-center justify-center p-6 sm:p-10">
         <div className="w-full max-w-md">
-          <div className="lg:hidden flex items-center gap-2.5 mb-8">
-            <div className="w-8 h-8 rounded-lg bg-blue-700 flex items-center justify-center">
-              <Mail className="w-4 h-4 text-white" />
+          <div className="lg:hidden flex items-center justify-between gap-2.5 mb-8">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-blue-700 flex items-center justify-center">
+                <Mail className="w-4 h-4 text-white" />
+              </div>
+              <span className="font-display text-lg font-semibold text-slate-900">
+                MailHarbor
+              </span>
             </div>
-            <span className="font-display text-lg font-semibold text-slate-900">
-              MailHarbor
-            </span>
+            <PWAInstallButton variant="compact" />
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-8">
