@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, isNull, or, sql, type SQL } from "drizzle-orm";
 import { getPostgresDb } from "../../db/index.ts";
 import {
   auditLogs,
@@ -306,6 +306,77 @@ export const store = {
       return row ?? null;
     }
     return localStore.state.tenants.find((t) => t.slug === normalized) ?? null;
+  },
+
+  async listTenants(options?: {
+    search?: string;
+    status?: "active" | "suspended" | "grace_period" | "deactivated";
+    limit?: number;
+    offset?: number;
+  }): Promise<{ tenants: TenantRecord[]; total: number }> {
+    const limit = Math.min(Math.max(Math.trunc(options?.limit ?? 50), 1), 100);
+    const offset = Math.max(Math.trunc(options?.offset ?? 0), 0);
+    const search = options?.search?.trim() || "";
+    const status = options?.status;
+    const isUuidSearch =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search);
+
+    const db = getPostgresDb();
+    if (db) {
+      const conditions: SQL[] = [];
+      if (status) {
+        conditions.push(eq(tenants.status, status));
+      }
+      if (search) {
+        const escaped = search.replace(/[\\%_]/g, "\\$&");
+        const pattern = `%${escaped}%`;
+        const searchConds: SQL[] = [
+          ilike(tenants.name, pattern),
+          ilike(tenants.slug, pattern),
+          ilike(tenants.externalTenantId, pattern),
+        ];
+        if (isUuidSearch) {
+          searchConds.push(eq(tenants.id, search));
+        }
+        const combined = or(...searchConds);
+        if (combined) conditions.push(combined);
+      }
+
+      const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+      const [{ total }] = await db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(tenants)
+        .where(whereClause);
+
+      const rows = await db
+        .select()
+        .from(tenants)
+        .where(whereClause)
+        .orderBy(desc(tenants.createdAt))
+        .limit(limit)
+        .offset(offset);
+
+      return { tenants: rows, total: Number(total ?? 0) };
+    }
+
+    const q = search.toLowerCase();
+    const filtered = localStore.state.tenants
+      .filter((t) => {
+        if (status && t.status !== status) return false;
+        if (!q) return true;
+        return (
+          t.name.toLowerCase().includes(q) ||
+          t.slug.toLowerCase().includes(q) ||
+          (t.externalTenantId?.toLowerCase().includes(q) ?? false) ||
+          t.id.toLowerCase() === q
+        );
+      })
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
+    return {
+      tenants: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+    };
   },
 
   async updateTenantStatus(

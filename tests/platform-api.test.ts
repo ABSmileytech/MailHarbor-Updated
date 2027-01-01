@@ -958,7 +958,7 @@ test("Vercel serverless entry point restores rewritten /api/v1/platform/* URLs a
 
     // Wrong HTTP method on known platform endpoints returns 405 with Allow header (not 404)
     const checks: Array<{ path: string; method: string; allow: string }> = [
-      { path: "v1/platform/tenants", method: "GET", allow: "POST" },
+      { path: "v1/platform/tenants", method: "DELETE", allow: "GET, POST" },
       { path: "v1/platform/licences/validate", method: "GET", allow: "POST" },
       { path: "v1/platform/health", method: "POST", allow: "GET" },
       { path: "v1/platform/tenants/tnt_1/status", method: "GET", allow: "PATCH" },
@@ -1617,6 +1617,160 @@ test("Licence event sync, MC-3D60-3387-04B8-F3B3 revocation, mismatch rejection,
       assert.equal(r.status, 405, `Expected 405 for ${check.method} ${check.path}`);
       assert.equal(r.headers.get("allow"), check.allow);
     }
+  } finally {
+    delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
+    delete process.env.PLATFORM_ADMIN_ISSUER;
+    delete process.env.PLATFORM_ADMIN_AUDIENCE;
+    delete process.env.PLATFORM_API_KEY_ID;
+    delete process.env.ENTITLEMENT_SIGNING_SECRET;
+    server.close();
+  }
+});
+
+test("GET /api/v1/platform/tenants enforces auth/scope and supports paginated auto-discovery with search and status filters", async () => {
+  resetStoreForTests();
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+  process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM = await exportSPKI(publicKey);
+  process.env.PLATFORM_ADMIN_ISSUER = "mailcore-super-admin";
+  process.env.PLATFORM_ADMIN_AUDIENCE = "mailharbor-platform-api";
+  process.env.PLATFORM_API_KEY_ID = "pk_list_test";
+  process.env.ENTITLEMENT_SIGNING_SECRET = "list-secret-key-0123456789";
+
+  const app = createApiApp();
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function callPlatform(
+    method: string,
+    pathWithQuery: string,
+    scope: string,
+    body?: Record<string, unknown>
+  ) {
+    const rawBody = body ? JSON.stringify(body) : "";
+    const pathname = pathWithQuery.split("?")[0];
+    const token = await new SignJWT({
+      scope,
+      method,
+      path: pathname,
+      bodyHash: crypto.createHash("sha256").update(rawBody).digest("hex"),
+    })
+      .setProtectedHeader({ alg: "EdDSA", kid: "pk_list_test" })
+      .setIssuer("mailcore-super-admin")
+      .setAudience("mailharbor-platform-api")
+      .setIssuedAt()
+      .setExpirationTime("2m")
+      .setJti(crypto.randomUUID())
+      .sign(privateKey);
+
+    return fetch(`${baseUrl}${pathWithQuery}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Platform-Key-Id": "pk_list_test",
+        ...(body
+          ? {
+              "Content-Type": "application/json",
+              "X-Idempotency-Key": crypto.randomUUID(),
+            }
+          : {}),
+      },
+      body: body ? rawBody : undefined,
+    });
+  }
+
+  try {
+    // 1. Unauthenticated request is rejected with 401
+    const unauth = await fetch(`${baseUrl}/api/v1/platform/tenants`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Wrong scope is rejected with 403
+    const forbidden = await callPlatform(
+      "GET",
+      "/api/v1/platform/tenants",
+      "platform:usage:read"
+    );
+    assert.equal(forbidden.status, 403);
+
+    // 3. Provision two tenants and suspend one
+    const t1 = await callPlatform(
+      "POST",
+      "/api/v1/platform/tenants",
+      "platform:tenants:write",
+      { tenantId: "tnt_alpha_01", organizationName: "Alpha Logistics" }
+    );
+    assert.equal(t1.status, 201);
+
+    const t2 = await callPlatform(
+      "POST",
+      "/api/v1/platform/tenants",
+      "platform:tenants:write",
+      { tenantId: "tnt_beta_02", organizationName: "Beta Ventures" }
+    );
+    assert.equal(t2.status, 201);
+
+    const suspendRes = await callPlatform(
+      "PATCH",
+      "/api/v1/platform/tenants/tnt_beta_02/status",
+      "platform:tenants:write",
+      { status: "suspended", reason: "Overdue invoice" }
+    );
+    assert.equal(suspendRes.status, 200);
+
+    // 4. List all tenants with pagination
+    const listAll = await callPlatform(
+      "GET",
+      "/api/v1/platform/tenants?limit=1&offset=0",
+      "platform:tenants:read"
+    );
+    assert.equal(listAll.status, 200);
+    const listJson = (await listAll.json()) as {
+      tenants: Array<{
+        tenantId: string;
+        internalTenantId: string;
+        name: string;
+        status: string;
+        subscription: { planCode: string };
+        entitlement: { signature: string };
+      }>;
+      total: number;
+      pagination: { total: number; limit: number; offset: number; hasMore: boolean };
+    };
+    assert.equal(listJson.total, 2);
+    assert.equal(listJson.tenants.length, 1);
+    assert.equal(listJson.pagination.hasMore, true);
+    assert.ok(listJson.tenants[0].internalTenantId);
+    assert.ok(listJson.tenants[0].entitlement.signature);
+    assert.equal("passwordHash" in (listJson.tenants[0] as Record<string, unknown>), false);
+
+    // 5. Filter by search and status
+    const filtered = await callPlatform(
+      "GET",
+      "/api/v1/platform/tenants?search=Alpha&status=active",
+      "platform:tenants:read"
+    );
+    assert.equal(filtered.status, 200);
+    const filteredJson = (await filtered.json()) as {
+      tenants: Array<{ tenantId: string; name: string }>;
+      total: number;
+    };
+    assert.equal(filteredJson.total, 1);
+    assert.equal(filteredJson.tenants[0].tenantId, "tnt_alpha_01");
+    assert.equal(filteredJson.tenants[0].name, "Alpha Logistics");
+
+    const suspendedOnly = await callPlatform(
+      "GET",
+      "/api/v1/platform/tenants?status=suspended",
+      "platform:tenants:read"
+    );
+    assert.equal(suspendedOnly.status, 200);
+    const suspendedJson = (await suspendedOnly.json()) as {
+      tenants: Array<{ tenantId: string }>;
+      total: number;
+    };
+    assert.equal(suspendedJson.total, 1);
+    assert.equal(suspendedJson.tenants[0].tenantId, "tnt_beta_02");
   } finally {
     delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
     delete process.env.PLATFORM_ADMIN_ISSUER;

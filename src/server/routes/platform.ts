@@ -437,6 +437,118 @@ platformRouter.post(
   }
 );
 
+const listTenantsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  offset: z.coerce.number().int().min(0).max(100000).optional(),
+  page: z.coerce.number().int().min(1).max(10000).optional(),
+  status: z.enum(["active", "suspended", "grace_period", "deactivated"]).optional(),
+  search: z.string().trim().max(120).optional(),
+});
+
+// List tenants for Mailcore auto-discovery (strictly authenticated, paginated, zero secrets/credentials)
+platformRouter.get(
+  "/tenants",
+  requirePlatformAuth("platform:tenants:read"),
+  async (req, res, next) => {
+    try {
+      const caller = req.platformCaller!;
+      const query = listTenantsQuerySchema.parse(req.query);
+      const limit = query.limit ?? 50;
+      const offset =
+        query.offset !== undefined
+          ? query.offset
+          : query.page !== undefined
+            ? (query.page - 1) * limit
+            : 0;
+
+      const { tenants: rows, total } = await store.listTenants({
+        search: query.search,
+        status: query.status,
+        limit,
+        offset,
+      });
+
+      const items = await Promise.all(
+        rows.map(async (tenant) => {
+          const [{ entitlement, usage }, storedLicence, memberships] = await Promise.all([
+            getTenantEntitlementAndUsage(tenant.id),
+            store.findLicenceByTenantId(tenant.id),
+            store.listTenantMemberships(tenant.id),
+          ]);
+          const ownerMembership =
+            memberships.find((m) => m.role === "owner") ?? memberships[0] ?? null;
+          const ownerUser = ownerMembership
+            ? await store.findUserById(ownerMembership.userId)
+            : null;
+
+          const extKey = canonicalTenantIdOf(tenant);
+          const signedEntitlement = buildSignedPlatformEntitlement(entitlement, extKey);
+          const licence = formatLicenceResponse(storedLicence, entitlement, extKey);
+
+          return {
+            id: tenant.id,
+            internalTenantId: tenant.id,
+            tenantId: extKey,
+            externalTenantId: tenant.externalTenantId,
+            name: tenant.name,
+            organizationName: tenant.name,
+            slug: tenant.slug,
+            accountType: tenant.accountType,
+            status: tenant.status,
+            suspensionReason: tenant.suspensionReason,
+            contactEmail: ownerUser?.email ?? null,
+            ownerEmail: ownerUser?.email ?? null,
+            createdAt: tenant.createdAt.toISOString(),
+            updatedAt: tenant.updatedAt.toISOString(),
+            subscription: {
+              planCode: entitlement.planType,
+              status: entitlement.licenseStatus,
+              effectiveStatus: entitlement.effectiveStatus,
+              maxUsers: entitlement.maxUsers,
+              maxMailboxes: entitlement.maxMailboxes,
+              version: entitlement.sourceVersion,
+              expiresAt: entitlement.expiresAt,
+              gracePeriodEndsAt: entitlement.gracePeriodEndsAt,
+              lastSyncStatus: entitlement.lastSyncStatus,
+              lastSyncedAt: entitlement.lastSyncedAt,
+              authoritativeSource: entitlement.authoritativeSource,
+            },
+            licence,
+            entitlement: signedEntitlement,
+            usage,
+          };
+        })
+      );
+
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        tenantId: null,
+        endpoint: "/api/v1/platform/tenants",
+        method: "GET",
+        issuer: caller.issuer,
+        status: "processed",
+        responseCode: 200,
+        responseBody: null,
+        requestTimestamp: caller.issuedAt,
+      });
+
+      res.json({
+        tenants: items,
+        total,
+        pagination: {
+          total,
+          limit,
+          offset,
+          hasMore: offset + items.length < total,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // Fetch tenant summary, subscription, authoritative licence, and signed entitlement
 platformRouter.get(
   "/tenants/:tenantId",
@@ -1770,7 +1882,7 @@ function methodNotAllowed(allowedMethods: string[]) {
 // Return 405 (instead of 404) when a known platform endpoint is called with the wrong HTTP method
 platformRouter.all("/", methodNotAllowed(["GET"]));
 platformRouter.all("/health", methodNotAllowed(["GET"]));
-platformRouter.all("/tenants", methodNotAllowed(["POST"]));
+platformRouter.all("/tenants", methodNotAllowed(["GET", "POST"]));
 platformRouter.all("/tenants/:tenantId", methodNotAllowed(["GET"]));
 platformRouter.all("/tenants/:tenantId/status", methodNotAllowed(["PATCH"]));
 platformRouter.all("/tenants/:tenantId/subscription", methodNotAllowed(["PUT"]));
