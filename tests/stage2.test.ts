@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { once } from "node:events";
-import type { Server } from "node:http";
-import { exportSPKI, generateKeyPair, SignJWT } from "jose";
+import { createServer, type Server } from "node:http";
+import { exportSPKI, generateKeyPair, jwtVerify, SignJWT } from "jose";
 import sharp from "sharp";
 import { createApiApp } from "../src/server/app.ts";
 import { resetStoreForTests } from "../src/server/db/store.ts";
@@ -11,6 +11,7 @@ import { resetRateLimitsForTests } from "../src/server/security/rateLimit.ts";
 import { clearPlatformKeyCache } from "../src/server/security/platformAuth.ts";
 import { generateTotpCode } from "../src/server/services/totp.ts";
 import { formatMboxEntry } from "../src/server/services/imapService.ts";
+import { fetchMailcorePlans } from "../src/server/services/mailcoreClient.ts";
 
 interface TestEnv {
   server: Server;
@@ -950,5 +951,103 @@ test("Contacts CSV export neutralizes formulas, mbox formatter escapes From line
     assert.equal(changeJson.action, "upgrade");
   } finally {
     env.cleanup();
+  }
+});
+
+test("Outbound Mailcore signing auto-detects Ed25519 (EdDSA), RSA (RS256), and EC P-256 (ES256) keys and rejects public keys", async () => {
+  const prevUrl = process.env.MAILCORE_API_BASE_URL;
+  const prevKey = process.env.MAILHARBOR_PRIVATE_KEY_PEM;
+
+  const keyCases = [
+    {
+      label: "ed25519-pkcs8",
+      alg: "EdDSA",
+      pair: crypto.generateKeyPairSync("ed25519"),
+      format: "pkcs8" as const,
+      quoteAndEscape: true,
+    },
+    {
+      label: "rsa-pkcs8",
+      alg: "RS256",
+      pair: crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }),
+      format: "pkcs8" as const,
+      quoteAndEscape: false,
+    },
+    {
+      label: "rsa-pkcs1",
+      alg: "RS256",
+      pair: crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }),
+      format: "pkcs1" as const,
+      quoteAndEscape: false,
+    },
+    {
+      label: "ec-p256-sec1",
+      alg: "ES256",
+      pair: crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }),
+      format: "sec1" as const,
+      quoteAndEscape: true,
+    },
+  ];
+
+  let activePublicKey: crypto.KeyObject | null = null;
+  let activeExpectedAlg = "";
+
+  const mockMailcore = createServer(async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || "";
+      assert.ok(authHeader.startsWith("Bearer "));
+      const token = authHeader.slice(7);
+      assert.ok(activePublicKey);
+      const verified = await jwtVerify(token, activePublicKey, {
+        algorithms: [activeExpectedAlg],
+      });
+      assert.equal(verified.protectedHeader.alg, activeExpectedAlg);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          plans: [
+            { planType: "free", name: "Free", priceMonthlyNgn: 0, maxMailboxes: 4, maxUsers: 1 },
+            { planType: "starter", name: "Starter", priceMonthlyNgn: 15000, maxMailboxes: 10, maxUsers: 3 },
+          ],
+        })
+      );
+    } catch (err) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "bad token" }));
+    }
+  });
+
+  await new Promise<void>((resolve) => mockMailcore.listen(0, "127.0.0.1", resolve));
+  const addr = mockMailcore.address();
+  assert.ok(addr && typeof addr === "object");
+  process.env.MAILCORE_API_BASE_URL = `http://127.0.0.1:${addr.port}/api/v1/platform`;
+
+  try {
+    for (const tc of keyCases) {
+      activePublicKey = tc.pair.publicKey;
+      activeExpectedAlg = tc.alg;
+      let pem = tc.pair.privateKey.export({ type: tc.format, format: "pem" }).toString();
+      if (tc.quoteAndEscape) {
+        pem = `"${pem.replace(/\n/g, "\\n")}"`;
+      }
+      process.env.MAILHARBOR_PRIVATE_KEY_PEM = pem;
+      const result = await fetchMailcorePlans();
+      assert.equal(result.ok, true, `Expected ${tc.label} to succeed: ${result.error || ""}`);
+      assert.equal(result.plans?.length, 2);
+    }
+
+    // Accidental public key in MAILHARBOR_PRIVATE_KEY_PEM gives a clear message
+    process.env.MAILHARBOR_PRIVATE_KEY_PEM = keyCases[0].pair.publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const pubErr = await fetchMailcorePlans();
+    assert.equal(pubErr.ok, false);
+    assert.match(pubErr.error || "", /public key/i);
+  } finally {
+    await new Promise<void>((resolve) => mockMailcore.close(() => resolve()));
+    if (prevUrl === undefined) delete process.env.MAILCORE_API_BASE_URL;
+    else process.env.MAILCORE_API_BASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.MAILHARBOR_PRIVATE_KEY_PEM;
+    else process.env.MAILHARBOR_PRIVATE_KEY_PEM = prevKey;
   }
 });

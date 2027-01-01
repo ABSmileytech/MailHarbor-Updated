@@ -1,19 +1,43 @@
 import crypto from "node:crypto";
-import { importPKCS8, SignJWT } from "jose";
+import { SignJWT } from "jose";
 import { config } from "../config.ts";
 import { computeBodySha256Hex } from "./platformSigning.ts";
 import { normalizeFeaturesInput } from "./licenceSync.ts";
 import type { PlanCatalogEntry } from "../../shared/types.ts";
 
-let cachedPrivatePem = "";
-let cachedPrivateKey: CryptoKey | Uint8Array | null = null;
+type OutboundAlg = "EdDSA" | "RS256" | "ES256";
 
-async function getSigningKey(pem: string) {
-  if (cachedPrivateKey && cachedPrivatePem === pem) return cachedPrivateKey;
-  const key = await importPKCS8(pem, "EdDSA");
+let cachedPrivatePem = "";
+let cachedSigningEntry: { key: crypto.KeyObject; alg: OutboundAlg } | null = null;
+
+function detectOutboundSigningAlg(key: crypto.KeyObject): OutboundAlg {
+  const keyType = key.asymmetricKeyType;
+  if (keyType === "ed25519") return "EdDSA";
+  if (keyType === "rsa") return "RS256";
+  if (keyType === "ec") {
+    const curve = key.asymmetricKeyDetails?.namedCurve;
+    if (curve === "prime256v1" || curve === "P-256") return "ES256";
+    throw new Error(
+      `Unsupported EC curve "${curve || "unknown"}" in MAILHARBOR_PRIVATE_KEY_PEM. Use Ed25519 (EdDSA), RSA (RS256), or EC P-256 (ES256).`
+    );
+  }
+  throw new Error(
+    `Unsupported private key type "${keyType || "unknown"}" in MAILHARBOR_PRIVATE_KEY_PEM. Use Ed25519 (EdDSA), RSA (RS256), or EC P-256 (ES256).`
+  );
+}
+
+function getSigningKey(pem: string): { key: crypto.KeyObject; alg: OutboundAlg } {
+  if (cachedSigningEntry && cachedPrivatePem === pem) return cachedSigningEntry;
+  if (/BEGIN (?:[A-Z0-9 ]+ )?PUBLIC KEY/.test(pem)) {
+    throw new Error(
+      "MAILHARBOR_PRIVATE_KEY_PEM contains a public key. Paste the private key instead."
+    );
+  }
+  const key = crypto.createPrivateKey(pem);
+  const alg = detectOutboundSigningAlg(key);
   cachedPrivatePem = pem;
-  cachedPrivateKey = key;
-  return key;
+  cachedSigningEntry = { key, alg };
+  return cachedSigningEntry;
 }
 
 export function getMailcorePullConfigStatus(): {
@@ -54,9 +78,9 @@ async function signOutboundRequest(
   path: string,
   rawBody: string
 ): Promise<string> {
-  const key = await getSigningKey(config.platform.outboundPrivateKeyPem());
+  const { key, alg } = getSigningKey(config.platform.outboundPrivateKeyPem());
   const keyId = config.platform.outboundKeyId();
-  const header: { alg: string; kid?: string } = { alg: "EdDSA" };
+  const header: { alg: OutboundAlg; kid?: string } = { alg };
   if (keyId) header.kid = keyId;
 
   return new SignJWT({
