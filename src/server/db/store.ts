@@ -20,6 +20,7 @@ import {
   profileImages,
   recoveryCodes,
   subscriptionEntitlements,
+  tenantLicences,
   tenantMemberships,
   tenants,
   twoFactorAuth,
@@ -48,6 +49,7 @@ import type {
   ProfileImageRecord,
   RecoveryCodeRecord,
   SubscriptionEntitlementRecord,
+  TenantLicenceRecord,
   TenantMembershipRecord,
   TenantRecord,
   TwoFactorAuthRecord,
@@ -70,6 +72,7 @@ interface LocalDbSnapshot {
   emailFolders: EmailFolderRecord[];
   drafts: DraftRecord[];
   subscriptionEntitlements: SubscriptionEntitlementRecord[];
+  tenantLicences: TenantLicenceRecord[];
   notifications: NotificationRecord[];
   auditLogs: AuditLogRecord[];
   platformIntegrationEvents: PlatformEventRecord[];
@@ -104,6 +107,7 @@ function createEmptySnapshot(): LocalDbSnapshot {
     emailFolders: [],
     drafts: [],
     subscriptionEntitlements: [],
+    tenantLicences: [],
     notifications: [],
     auditLogs: [],
     platformIntegrationEvents: [],
@@ -328,6 +332,75 @@ export const store = {
     tenant.suspensionReason = reason ?? null;
     tenant.updatedAt = new Date();
     localStore.save();
+    return tenant;
+  },
+
+  async linkTenantExternalId(
+    tenantId: string,
+    externalTenantId: string
+  ): Promise<TenantRecord> {
+    const normalized = externalTenantId.trim();
+    const db = getPostgresDb();
+    if (db) {
+      return db.transaction(async (tx) => {
+        const [tenant] = await tx
+          .select()
+          .from(tenants)
+          .where(eq(tenants.id, tenantId))
+          .limit(1);
+        if (!tenant) {
+          throw Object.assign(new Error("Tenant not found."), { code: "TENANT_NOT_FOUND", statusCode: 404 });
+        }
+        if (tenant.externalTenantId && tenant.externalTenantId !== normalized) {
+          throw Object.assign(
+            new Error("This workspace is already linked to a different external tenant ID."),
+            { code: "TENANT_ID_ALREADY_LINKED", statusCode: 409 }
+          );
+        }
+        const [other] = await tx
+          .select()
+          .from(tenants)
+          .where(eq(tenants.externalTenantId, normalized))
+          .limit(1);
+        if (other && other.id !== tenantId) {
+          throw Object.assign(
+            new Error("This external tenant ID is already linked to another workspace."),
+            { code: "EXTERNAL_TENANT_ID_IN_USE", statusCode: 409 }
+          );
+        }
+        if (tenant.externalTenantId === normalized) return tenant;
+        const [updated] = await tx
+          .update(tenants)
+          .set({ externalTenantId: normalized, updatedAt: new Date() })
+          .where(eq(tenants.id, tenantId))
+          .returning();
+        return updated;
+      });
+    }
+
+    const s = localStore.state;
+    const tenant = s.tenants.find((t) => t.id === tenantId);
+    if (!tenant) {
+      throw Object.assign(new Error("Tenant not found."), { code: "TENANT_NOT_FOUND", statusCode: 404 });
+    }
+    if (tenant.externalTenantId && tenant.externalTenantId !== normalized) {
+      throw Object.assign(
+        new Error("This workspace is already linked to a different external tenant ID."),
+        { code: "TENANT_ID_ALREADY_LINKED", statusCode: 409 }
+      );
+    }
+    const other = s.tenants.find((t) => t.externalTenantId === normalized);
+    if (other && other.id !== tenantId) {
+      throw Object.assign(
+        new Error("This external tenant ID is already linked to another workspace."),
+        { code: "EXTERNAL_TENANT_ID_IN_USE", statusCode: 409 }
+      );
+    }
+    if (tenant.externalTenantId !== normalized) {
+      tenant.externalTenantId = normalized;
+      tenant.updatedAt = new Date();
+      localStore.save();
+    }
     return tenant;
   },
 
@@ -1503,6 +1576,8 @@ export const store = {
           gracePeriodEndsAt: new Date(
             now.getTime() + config.entitlementGracePeriodMs
           ),
+          lastSyncStatus: "never",
+          authoritativeSource: "local_default",
         })
         .returning();
       return created;
@@ -1512,7 +1587,27 @@ export const store = {
     const existing = s.subscriptionEntitlements.find(
       (e) => e.tenantId === tenantId
     );
-    if (existing) return existing;
+    if (existing) {
+      const defaults: Partial<SubscriptionEntitlementRecord> = {
+        externalTenantId: null,
+        licenceId: null,
+        licenceKey: null,
+        startsAt: null,
+        renewedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+        lastSyncStatus: "never",
+        lastSyncError: null,
+        lastSyncedAt: null,
+        lastEventId: null,
+        lastEventType: null,
+        authoritativeSource: "local_default",
+      };
+      return {
+        ...defaults,
+        ...existing,
+      } as SubscriptionEntitlementRecord;
+    }
     const now = new Date();
     const created: SubscriptionEntitlementRecord = {
       id: generateUuid(),
@@ -1529,6 +1624,19 @@ export const store = {
       gracePeriodEndsAt: new Date(
         now.getTime() + config.entitlementGracePeriodMs
       ),
+      externalTenantId: null,
+      licenceId: null,
+      licenceKey: null,
+      startsAt: null,
+      renewedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+      lastSyncStatus: "never",
+      lastSyncError: null,
+      lastSyncedAt: null,
+      lastEventId: null,
+      lastEventType: null,
+      authoritativeSource: "local_default",
       updatedAt: now,
     };
     s.subscriptionEntitlements.push(created);
@@ -1549,6 +1657,19 @@ export const store = {
       verifiedAt: Date;
       expiresAt: Date | null;
       gracePeriodEndsAt: Date | null;
+      externalTenantId?: string | null;
+      licenceId?: string | null;
+      licenceKey?: string | null;
+      startsAt?: Date | null;
+      renewedAt?: Date | null;
+      revokedAt?: Date | null;
+      revocationReason?: string | null;
+      lastSyncStatus?: string;
+      lastSyncError?: string | null;
+      lastSyncedAt?: Date | null;
+      lastEventId?: string | null;
+      lastEventType?: string | null;
+      authoritativeSource?: string;
     }
   ): Promise<SubscriptionEntitlementRecord> {
     const db = getPostgresDb();
@@ -1559,16 +1680,35 @@ export const store = {
         .where(eq(subscriptionEntitlements.tenantId, tenantId))
         .limit(1);
       if (existing) {
+        const cleanPatch = Object.fromEntries(
+          Object.entries(input).filter(([, v]) => v !== undefined)
+        );
         const [updated] = await db
           .update(subscriptionEntitlements)
-          .set({ ...input, updatedAt: new Date() })
+          .set({ ...cleanPatch, updatedAt: new Date() })
           .where(eq(subscriptionEntitlements.tenantId, tenantId))
           .returning();
         return updated;
       }
       const [created] = await db
         .insert(subscriptionEntitlements)
-        .values({ tenantId, ...input })
+        .values({
+          tenantId,
+          ...input,
+          externalTenantId: input.externalTenantId ?? null,
+          licenceId: input.licenceId ?? null,
+          licenceKey: input.licenceKey ?? null,
+          startsAt: input.startsAt ?? null,
+          renewedAt: input.renewedAt ?? null,
+          revokedAt: input.revokedAt ?? null,
+          revocationReason: input.revocationReason ?? null,
+          lastSyncStatus: input.lastSyncStatus ?? "synced",
+          lastSyncError: input.lastSyncError ?? null,
+          lastSyncedAt: input.lastSyncedAt ?? input.verifiedAt,
+          lastEventId: input.lastEventId ?? null,
+          lastEventType: input.lastEventType ?? null,
+          authoritativeSource: input.authoritativeSource ?? "mailcore",
+        })
         .returning();
       return created;
     }
@@ -1579,7 +1719,10 @@ export const store = {
     );
     const now = new Date();
     if (existing) {
-      Object.assign(existing, input, { updatedAt: now });
+      const cleanPatch = Object.fromEntries(
+        Object.entries(input).filter(([, v]) => v !== undefined)
+      );
+      Object.assign(existing, cleanPatch, { updatedAt: now });
       localStore.save();
       return existing;
     }
@@ -1587,11 +1730,471 @@ export const store = {
       id: generateUuid(),
       tenantId,
       ...input,
+      externalTenantId: input.externalTenantId ?? null,
+      licenceId: input.licenceId ?? null,
+      licenceKey: input.licenceKey ?? null,
+      startsAt: input.startsAt ?? null,
+      renewedAt: input.renewedAt ?? null,
+      revokedAt: input.revokedAt ?? null,
+      revocationReason: input.revocationReason ?? null,
+      lastSyncStatus: input.lastSyncStatus ?? "synced",
+      lastSyncError: input.lastSyncError ?? null,
+      lastSyncedAt: input.lastSyncedAt ?? input.verifiedAt,
+      lastEventId: input.lastEventId ?? null,
+      lastEventType: input.lastEventType ?? null,
+      authoritativeSource: input.authoritativeSource ?? "mailcore",
       updatedAt: now,
     };
     s.subscriptionEntitlements.push(created);
     localStore.save();
     return created;
+  },
+
+  // ---------------- AUTHORITATIVE TENANT LICENCES ----------------
+  async findLicenceByKey(licenceKey: string): Promise<TenantLicenceRecord | null> {
+    const normalized = licenceKey.trim().toUpperCase();
+    const db = getPostgresDb();
+    if (db) {
+      const [row] = await db
+        .select()
+        .from(tenantLicences)
+        .where(eq(tenantLicences.licenceKey, normalized))
+        .limit(1);
+      return row ?? null;
+    }
+    return (
+      localStore.state.tenantLicences.find(
+        (l) => l.licenceKey.toUpperCase() === normalized
+      ) ?? null
+    );
+  },
+
+  async findLicenceById(licenceId: string): Promise<TenantLicenceRecord | null> {
+    const normalized = licenceId.trim();
+    const db = getPostgresDb();
+    if (db) {
+      const [row] = await db
+        .select()
+        .from(tenantLicences)
+        .where(eq(tenantLicences.licenceId, normalized))
+        .limit(1);
+      return row ?? null;
+    }
+    return (
+      localStore.state.tenantLicences.find((l) => l.licenceId === normalized) ??
+      null
+    );
+  },
+
+  async findLicenceByTenantId(tenantId: string): Promise<TenantLicenceRecord | null> {
+    const db = getPostgresDb();
+    if (db) {
+      const [row] = await db
+        .select()
+        .from(tenantLicences)
+        .where(eq(tenantLicences.tenantId, tenantId))
+        .limit(1);
+      return row ?? null;
+    }
+    return (
+      localStore.state.tenantLicences.find((l) => l.tenantId === tenantId) ??
+      null
+    );
+  },
+
+  async upsertTenantLicence(input: {
+    licenceKey: string;
+    licenceId?: string | null;
+    tenantId?: string | null;
+    externalTenantId?: string | null;
+    status: string;
+    planType: string;
+    maxUsers: number;
+    maxMailboxes: number;
+    maxPrimaryMailboxes?: number | null;
+    maxConnectedAccounts?: number | null;
+    maxAttachmentSizeMb: number;
+    features: string[];
+    startsAt?: Date | null;
+    expiresAt?: Date | null;
+    renewedAt?: Date | null;
+    revokedAt?: Date | null;
+    revocationReason?: string | null;
+    sourceVersion: number;
+    signature?: string | null;
+    lastEventId?: string | null;
+    lastEventType?: string | null;
+    lastSyncStatus?: string;
+    lastSyncError?: string | null;
+    lastSyncedAt?: Date;
+  }): Promise<TenantLicenceRecord> {
+    const normalizedKey = input.licenceKey.trim().toUpperCase();
+    const now = new Date();
+    const syncTime = input.lastSyncedAt ?? now;
+    const db = getPostgresDb();
+
+    if (db) {
+      return db.transaction(async (tx) => {
+        const [byKey] = await tx
+          .select()
+          .from(tenantLicences)
+          .where(eq(tenantLicences.licenceKey, normalizedKey))
+          .limit(1);
+        const byId =
+          !byKey && input.licenceId
+            ? (
+                await tx
+                  .select()
+                  .from(tenantLicences)
+                  .where(eq(tenantLicences.licenceId, input.licenceId))
+                  .limit(1)
+              )[0]
+            : undefined;
+        const existing = byKey ?? byId ?? null;
+
+        if (
+          existing &&
+          existing.tenantId &&
+          input.tenantId &&
+          existing.tenantId !== input.tenantId
+        ) {
+          throw Object.assign(
+            new Error("This licence key is already assigned to a different tenant."),
+            { code: "LICENCE_TENANT_MISMATCH", statusCode: 409 }
+          );
+        }
+
+        if (input.tenantId) {
+          const [otherForTenant] = await tx
+            .select()
+            .from(tenantLicences)
+            .where(eq(tenantLicences.tenantId, input.tenantId))
+            .limit(1);
+          if (otherForTenant && otherForTenant.licenceKey !== normalizedKey) {
+            // Release old licence slot on this tenant so replacement licence becomes active atomically
+            await tx
+              .update(tenantLicences)
+              .set({ tenantId: null, updatedAt: now })
+              .where(eq(tenantLicences.id, otherForTenant.id));
+          }
+        }
+
+        if (existing) {
+          const [updated] = await tx
+            .update(tenantLicences)
+            .set({
+              licenceKey: normalizedKey,
+              licenceId: input.licenceId !== undefined ? input.licenceId : existing.licenceId,
+              tenantId: input.tenantId !== undefined ? input.tenantId : existing.tenantId,
+              externalTenantId:
+                input.externalTenantId !== undefined
+                  ? input.externalTenantId
+                  : existing.externalTenantId,
+              status: input.status,
+              planType: input.planType,
+              maxUsers: input.maxUsers,
+              maxMailboxes: input.maxMailboxes,
+              maxPrimaryMailboxes:
+                input.maxPrimaryMailboxes !== undefined
+                  ? input.maxPrimaryMailboxes
+                  : existing.maxPrimaryMailboxes,
+              maxConnectedAccounts:
+                input.maxConnectedAccounts !== undefined
+                  ? input.maxConnectedAccounts
+                  : existing.maxConnectedAccounts,
+              maxAttachmentSizeMb: input.maxAttachmentSizeMb,
+              features: input.features,
+              startsAt: input.startsAt !== undefined ? input.startsAt : existing.startsAt,
+              expiresAt: input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt,
+              renewedAt: input.renewedAt !== undefined ? input.renewedAt : existing.renewedAt,
+              revokedAt: input.revokedAt !== undefined ? input.revokedAt : existing.revokedAt,
+              revocationReason:
+                input.revocationReason !== undefined
+                  ? input.revocationReason
+                  : existing.revocationReason,
+              sourceVersion: input.sourceVersion,
+              signature: input.signature !== undefined ? input.signature : existing.signature,
+              lastEventId:
+                input.lastEventId !== undefined ? input.lastEventId : existing.lastEventId,
+              lastEventType:
+                input.lastEventType !== undefined ? input.lastEventType : existing.lastEventType,
+              lastSyncStatus: input.lastSyncStatus ?? "synced",
+              lastSyncError: input.lastSyncError ?? null,
+              lastSyncedAt: syncTime,
+              updatedAt: now,
+            })
+            .where(eq(tenantLicences.id, existing.id))
+            .returning();
+          return updated;
+        }
+
+        const [created] = await tx
+          .insert(tenantLicences)
+          .values({
+            licenceKey: normalizedKey,
+            licenceId: input.licenceId ?? null,
+            tenantId: input.tenantId ?? null,
+            externalTenantId: input.externalTenantId ?? null,
+            status: input.status,
+            planType: input.planType,
+            maxUsers: input.maxUsers,
+            maxMailboxes: input.maxMailboxes,
+            maxPrimaryMailboxes: input.maxPrimaryMailboxes ?? null,
+            maxConnectedAccounts: input.maxConnectedAccounts ?? null,
+            maxAttachmentSizeMb: input.maxAttachmentSizeMb,
+            features: input.features,
+            startsAt: input.startsAt ?? null,
+            expiresAt: input.expiresAt ?? null,
+            renewedAt: input.renewedAt ?? null,
+            revokedAt: input.revokedAt ?? null,
+            revocationReason: input.revocationReason ?? null,
+            sourceVersion: input.sourceVersion,
+            signature: input.signature ?? null,
+            lastEventId: input.lastEventId ?? null,
+            lastEventType: input.lastEventType ?? null,
+            lastSyncStatus: input.lastSyncStatus ?? "synced",
+            lastSyncError: input.lastSyncError ?? null,
+            lastSyncedAt: syncTime,
+          })
+          .returning();
+        return created;
+      });
+    }
+
+    const s = localStore.state;
+    const existing =
+      s.tenantLicences.find((l) => l.licenceKey.toUpperCase() === normalizedKey) ??
+      (input.licenceId
+        ? s.tenantLicences.find((l) => l.licenceId === input.licenceId)
+        : undefined) ??
+      null;
+
+    if (
+      existing &&
+      existing.tenantId &&
+      input.tenantId &&
+      existing.tenantId !== input.tenantId
+    ) {
+      throw Object.assign(
+        new Error("This licence key is already assigned to a different tenant."),
+        { code: "LICENCE_TENANT_MISMATCH", statusCode: 409 }
+      );
+    }
+
+    if (input.tenantId) {
+      for (const item of s.tenantLicences) {
+        if (item.tenantId === input.tenantId && item.licenceKey.toUpperCase() !== normalizedKey) {
+          item.tenantId = null;
+          item.updatedAt = now;
+        }
+      }
+    }
+
+    if (existing) {
+      Object.assign(existing, {
+        licenceKey: normalizedKey,
+        licenceId: input.licenceId !== undefined ? input.licenceId : existing.licenceId,
+        tenantId: input.tenantId !== undefined ? input.tenantId : existing.tenantId,
+        externalTenantId:
+          input.externalTenantId !== undefined
+            ? input.externalTenantId
+            : existing.externalTenantId,
+        status: input.status,
+        planType: input.planType,
+        maxUsers: input.maxUsers,
+        maxMailboxes: input.maxMailboxes,
+        maxPrimaryMailboxes:
+          input.maxPrimaryMailboxes !== undefined
+            ? input.maxPrimaryMailboxes
+            : existing.maxPrimaryMailboxes,
+        maxConnectedAccounts:
+          input.maxConnectedAccounts !== undefined
+            ? input.maxConnectedAccounts
+            : existing.maxConnectedAccounts,
+        maxAttachmentSizeMb: input.maxAttachmentSizeMb,
+        features: input.features,
+        startsAt: input.startsAt !== undefined ? input.startsAt : existing.startsAt,
+        expiresAt: input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt,
+        renewedAt: input.renewedAt !== undefined ? input.renewedAt : existing.renewedAt,
+        revokedAt: input.revokedAt !== undefined ? input.revokedAt : existing.revokedAt,
+        revocationReason:
+          input.revocationReason !== undefined
+            ? input.revocationReason
+            : existing.revocationReason,
+        sourceVersion: input.sourceVersion,
+        signature: input.signature !== undefined ? input.signature : existing.signature,
+        lastEventId: input.lastEventId !== undefined ? input.lastEventId : existing.lastEventId,
+        lastEventType:
+          input.lastEventType !== undefined ? input.lastEventType : existing.lastEventType,
+        lastSyncStatus: input.lastSyncStatus ?? "synced",
+        lastSyncError: input.lastSyncError ?? null,
+        lastSyncedAt: syncTime,
+        updatedAt: now,
+      });
+      localStore.save();
+      return existing;
+    }
+
+    const created: TenantLicenceRecord = {
+      id: generateUuid(),
+      licenceKey: normalizedKey,
+      licenceId: input.licenceId ?? null,
+      tenantId: input.tenantId ?? null,
+      externalTenantId: input.externalTenantId ?? null,
+      status: input.status,
+      planType: input.planType,
+      maxUsers: input.maxUsers,
+      maxMailboxes: input.maxMailboxes,
+      maxPrimaryMailboxes: input.maxPrimaryMailboxes ?? null,
+      maxConnectedAccounts: input.maxConnectedAccounts ?? null,
+      maxAttachmentSizeMb: input.maxAttachmentSizeMb,
+      features: input.features,
+      startsAt: input.startsAt ?? null,
+      expiresAt: input.expiresAt ?? null,
+      renewedAt: input.renewedAt ?? null,
+      revokedAt: input.revokedAt ?? null,
+      revocationReason: input.revocationReason ?? null,
+      sourceVersion: input.sourceVersion,
+      signature: input.signature ?? null,
+      lastEventId: input.lastEventId ?? null,
+      lastEventType: input.lastEventType ?? null,
+      lastSyncStatus: input.lastSyncStatus ?? "synced",
+      lastSyncError: input.lastSyncError ?? null,
+      lastSyncedAt: syncTime,
+      createdAt: now,
+      updatedAt: now,
+    };
+    s.tenantLicences.push(created);
+    localStore.save();
+    return created;
+  },
+
+  async claimLicenceForTenant(
+    licenceKey: string,
+    tenantId: string,
+    externalTenantId?: string | null
+  ): Promise<TenantLicenceRecord> {
+    const normalizedKey = licenceKey.trim().toUpperCase();
+    const now = new Date();
+    const db = getPostgresDb();
+    if (db) {
+      return db.transaction(async (tx) => {
+        const [lic] = await tx
+          .select()
+          .from(tenantLicences)
+          .where(eq(tenantLicences.licenceKey, normalizedKey))
+          .limit(1);
+        if (!lic) {
+          throw Object.assign(
+            new Error("Licence key not found. Ensure it was created in Mailcore and synced to MailHarbor."),
+            { code: "LICENCE_NOT_FOUND", statusCode: 404 }
+          );
+        }
+        if (lic.tenantId && lic.tenantId !== tenantId) {
+          throw Object.assign(
+            new Error("This licence key is already activated on another workspace. One licence activates one tenant."),
+            { code: "LICENCE_ALREADY_ASSIGNED", statusCode: 409 }
+          );
+        }
+        if (lic.status === "revoked") {
+          throw Object.assign(
+            new Error(lic.revocationReason || "This licence key has been revoked."),
+            { code: "LICENCE_REVOKED", statusCode: 403 }
+          );
+        }
+        if (lic.status === "suspended") {
+          throw Object.assign(
+            new Error("This licence key is currently suspended."),
+            { code: "LICENCE_SUSPENDED", statusCode: 403 }
+          );
+        }
+        if (lic.status === "expired" || (lic.expiresAt && lic.expiresAt.getTime() < now.getTime())) {
+          throw Object.assign(
+            new Error("This licence key has expired."),
+            { code: "LICENCE_EXPIRED", statusCode: 403 }
+          );
+        }
+
+        const [otherForTenant] = await tx
+          .select()
+          .from(tenantLicences)
+          .where(eq(tenantLicences.tenantId, tenantId))
+          .limit(1);
+        if (otherForTenant && otherForTenant.id !== lic.id) {
+          await tx
+            .update(tenantLicences)
+            .set({ tenantId: null, updatedAt: now })
+            .where(eq(tenantLicences.id, otherForTenant.id));
+        }
+
+        const [updated] = await tx
+          .update(tenantLicences)
+          .set({
+            tenantId,
+            externalTenantId: externalTenantId ?? lic.externalTenantId,
+            lastEventType: "licence.assigned",
+            lastSyncStatus: "synced",
+            lastSyncError: null,
+            lastSyncedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(tenantLicences.id, lic.id))
+          .returning();
+        return updated;
+      });
+    }
+
+    const s = localStore.state;
+    const lic = s.tenantLicences.find(
+      (l) => l.licenceKey.toUpperCase() === normalizedKey
+    );
+    if (!lic) {
+      throw Object.assign(
+        new Error("Licence key not found. Ensure it was created in Mailcore and synced to MailHarbor."),
+        { code: "LICENCE_NOT_FOUND", statusCode: 404 }
+      );
+    }
+    if (lic.tenantId && lic.tenantId !== tenantId) {
+      throw Object.assign(
+        new Error("This licence key is already activated on another workspace. One licence activates one tenant."),
+        { code: "LICENCE_ALREADY_ASSIGNED", statusCode: 409 }
+      );
+    }
+    if (lic.status === "revoked") {
+      throw Object.assign(
+        new Error(lic.revocationReason || "This licence key has been revoked."),
+        { code: "LICENCE_REVOKED", statusCode: 403 }
+      );
+    }
+    if (lic.status === "suspended") {
+      throw Object.assign(
+        new Error("This licence key is currently suspended."),
+        { code: "LICENCE_SUSPENDED", statusCode: 403 }
+      );
+    }
+    if (lic.status === "expired" || (lic.expiresAt && lic.expiresAt.getTime() < now.getTime())) {
+      throw Object.assign(
+        new Error("This licence key has expired."),
+        { code: "LICENCE_EXPIRED", statusCode: 403 }
+      );
+    }
+
+    for (const item of s.tenantLicences) {
+      if (item.tenantId === tenantId && item.id !== lic.id) {
+        item.tenantId = null;
+        item.updatedAt = now;
+      }
+    }
+
+    lic.tenantId = tenantId;
+    lic.externalTenantId = externalTenantId ?? lic.externalTenantId;
+    lic.lastEventType = "licence.assigned";
+    lic.lastSyncStatus = "synced";
+    lic.lastSyncError = null;
+    lic.lastSyncedAt = now;
+    lic.updatedAt = now;
+    localStore.save();
+    return lic;
   },
 
   // ---------------- NOTIFICATIONS ----------------
@@ -1785,9 +2388,30 @@ export const store = {
     );
   },
 
+  async findPlatformEventByEventId(
+    eventId: string
+  ): Promise<PlatformEventRecord | null> {
+    const db = getPostgresDb();
+    if (db) {
+      const [row] = await db
+        .select()
+        .from(platformIntegrationEvents)
+        .where(eq(platformIntegrationEvents.eventId, eventId))
+        .limit(1);
+      return row ?? null;
+    }
+    return (
+      localStore.state.platformIntegrationEvents.find(
+        (e) => e.eventId === eventId
+      ) ?? null
+    );
+  },
+
   async recordPlatformEvent(input: {
     jti: string;
     idempotencyKey: string;
+    eventId?: string | null;
+    eventType?: string | null;
     tenantId?: string | null;
     endpoint: string;
     method: string;
@@ -1802,6 +2426,8 @@ export const store = {
       await db.insert(platformIntegrationEvents).values({
         jti: input.jti,
         idempotencyKey: input.idempotencyKey,
+        eventId: input.eventId ?? null,
+        eventType: input.eventType ?? null,
         tenantId: input.tenantId ?? null,
         endpoint: input.endpoint,
         method: input.method,
@@ -1817,6 +2443,8 @@ export const store = {
       id: generateUuid(),
       jti: input.jti,
       idempotencyKey: input.idempotencyKey,
+      eventId: input.eventId ?? null,
+      eventType: input.eventType ?? null,
       tenantId: input.tenantId ?? null,
       endpoint: input.endpoint,
       method: input.method,

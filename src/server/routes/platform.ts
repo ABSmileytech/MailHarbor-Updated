@@ -1,115 +1,89 @@
 import { Router } from "express";
 import { z } from "zod";
 import { store } from "../db/store.ts";
-import { config } from "../config.ts";
 import { requirePlatformAuth } from "../security/platformAuth.ts";
 import {
-  PLAN_CATALOG,
   defaultGraceEndDate,
   getPlanFeatures,
   getTenantEntitlementAndUsage,
+  toPublicTenantLicence,
 } from "../services/entitlement.ts";
 import {
   buildSignedLicence,
   buildSignedPlatformEntitlement,
   deriveLicenceKey,
+  signPayloadHmac,
   verifyPayloadHmac,
 } from "../services/platformSigning.ts";
+import {
+  LicenceSyncError,
+  applyAuthoritativeLicenceToTenant,
+  getPlanDefaults,
+  normalizeLicenseStatus,
+  parseDateInput,
+} from "../services/licenceSync.ts";
 import { recordAudit } from "../services/audit.ts";
 import { notifyTenant } from "../services/notifications.ts";
+import type { TenantLicenceRecord, TenantRecord } from "../db/types.ts";
+import type { PublicEntitlement } from "../../shared/types.ts";
 
 export const platformRouter = Router();
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function resolveTenant(idOrExternalId: string) {
-  if (UUID_RE.test(idOrExternalId)) {
-    const byId = await store.findTenantById(idOrExternalId);
+const LICENCE_KEY_RE = /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/i;
+
+const SUPPORTED_PLATFORM_EVENTS = [
+  "licence.created",
+  "licence.updated",
+  "licence.assigned",
+  "licence.status_updated",
+  "licence.suspended",
+  "licence.revoked",
+  "licence.expired",
+  "subscription.changed",
+  "entitlement.updated",
+] as const;
+
+function canonicalTenantIdOf(tenant: TenantRecord): string {
+  return tenant.externalTenantId || tenant.id;
+}
+
+async function resolveTenant(idOrExternalId: string): Promise<TenantRecord | null> {
+  const trimmed = idOrExternalId.trim();
+  if (!trimmed) return null;
+  if (UUID_RE.test(trimmed)) {
+    const byId = await store.findTenantById(trimmed);
     if (byId) return byId;
   }
-  return store.findTenantByExternalId(idOrExternalId);
+  return store.findTenantByExternalId(trimmed);
 }
 
-function normalizePlanCode(raw: string): string {
-  const lower = raw.trim().toLowerCase();
-  if (lower === "pro" || lower === "business_pro") return "professional";
-  return lower || "free";
+function formatLicenceResponse(
+  stored: TenantLicenceRecord | null,
+  entitlement: PublicEntitlement,
+  canonicalTenantId: string
+) {
+  if (stored) {
+    const pub = toPublicTenantLicence(stored);
+    const core = {
+      licenceKey: pub.licenceKey,
+      tenantId: canonicalTenantId,
+      status: pub.status,
+      expiresAt: pub.expiresAt,
+    };
+    return {
+      ...pub,
+      signature: stored.signature ?? signPayloadHmac(core),
+    };
+  }
+  return buildSignedLicence(
+    canonicalTenantId,
+    entitlement.licenseStatus,
+    entitlement.expiresAt
+  );
 }
-
-function normalizeLicenseStatus(
-  raw: string | undefined
-): "active" | "grace_period" | "suspended" | "expired" {
-  const lower = (raw ?? "active").trim().toLowerCase();
-  if (lower === "active" || lower === "trialing" || lower === "trial") {
-    return "active";
-  }
-  if (lower === "grace_period" || lower === "past_due") {
-    return "grace_period";
-  }
-  if (lower === "suspended" || lower === "paused") {
-    return "suspended";
-  }
-  if (lower === "expired" || lower === "cancelled" || lower === "canceled" || lower === "revoked") {
-    return "expired";
-  }
-  return "active";
-}
-
-function getPlanDefaults(planCode: string) {
-  const normalized = normalizePlanCode(planCode);
-  const entry = PLAN_CATALOG.find((p) => p.planType === normalized);
-  return {
-    planType: normalized,
-    maxUsers:
-      entry === undefined
-        ? config.defaultFreePlan.maxUsers
-        : (entry.maxUsers ?? 10000),
-    maxMailboxes:
-      entry === undefined
-        ? config.defaultFreePlan.maxMailboxes
-        : (entry.maxMailboxes ?? 10000),
-    maxAttachmentSizeMb: config.defaultFreePlan.maxAttachmentSizeMb,
-    features: getPlanFeatures(normalized),
-  };
-}
-
-const createTenantSchema = z
-  .object({
-    // Mailcore Control contract fields
-    tenantId: z.string().trim().min(1).max(120).optional(),
-    organizationName: z.string().trim().min(2).max(120).optional(),
-    primaryDomain: z.string().trim().max(160).optional(),
-    contactEmail: z.string().trim().email().max(255).optional(),
-    // Legacy MailHarbor contract fields
-    externalTenantId: z.string().trim().min(1).max(120).optional(),
-    name: z.string().trim().min(2).max(120).optional(),
-    slug: z.string().trim().min(2).max(80).optional(),
-    accountType: z.enum(["individual", "business"]).default("business"),
-    plan: z
-      .object({
-        planType: z.string().trim().min(1).max(40).default("free"),
-        maxUsers: z.number().int().min(1).max(10000).default(1),
-        maxMailboxes: z.number().int().min(1).max(10000).default(4),
-        maxAttachmentSizeMb: z.number().int().min(1).max(100).default(15),
-        features: z.array(z.string()).optional(),
-        expiresAt: z.string().datetime().nullable().optional(),
-      })
-      .optional(),
-  })
-  .refine((data) => Boolean(data.organizationName || data.name), {
-    message: "organizationName (or name) is required.",
-    path: ["organizationName"],
-  });
-
-const statusUpdateSchema = z.object({
-  status: z.enum(["active", "suspended", "grace_period", "deactivated"]),
-  reason: z.string().trim().max(300).nullable().optional(),
-  sourceVersion: z.number().int().min(1).optional(),
-  effectiveAt: z.string().datetime().optional(),
-  occurredAt: z.string().datetime().optional(),
-  updatedAt: z.string().datetime().optional(),
-});
 
 const isoDateTimeOrNullSchema = z
   .string()
@@ -123,6 +97,7 @@ const subscriptionStatusSchema = z.enum([
   "active",
   "trialing",
   "trial",
+  "unassigned",
   "grace_period",
   "past_due",
   "suspended",
@@ -141,33 +116,78 @@ const positiveIntOrNullSchema = z
   .nullable()
   .optional();
 
-const subscriptionUpdateSchema = z
+const createTenantSchema = z
   .object({
-    // Mailcore Control contract fields
-    planCode: z.string().trim().min(1).max(40).optional(),
-    status: subscriptionStatusSchema.optional(),
-    version: z.number().int().min(1).optional(),
-    maxPrimaryMailboxes: z.number().int().min(0).max(100000).nullable().optional(),
-    maxConnectedAccounts: z.number().int().min(0).max(100000).nullable().optional(),
-    maxTotalMailboxes: positiveIntOrNullSchema,
-    // Legacy MailHarbor contract fields
-    planType: z.string().trim().min(1).max(40).optional(),
-    maxUsers: positiveIntOrNullSchema,
-    maxMailboxes: positiveIntOrNullSchema,
-    maxAttachmentSizeMb: z.number().int().min(1).max(100).nullable().optional(),
-    features: z.array(z.string()).optional(),
-    licenseStatus: subscriptionStatusSchema.optional(),
-    sourceVersion: z.number().int().min(1).optional(),
-    expiresAt: isoDateTimeOrNullSchema,
-    gracePeriodEndsAt: isoDateTimeOrNullSchema,
-    signature: z.string().trim().max(256).optional(),
-    entitlement: z.record(z.string(), z.unknown()).optional(),
+    tenantId: z.string().trim().min(1).max(120).optional(),
+    organizationName: z.string().trim().min(2).max(120).optional(),
+    primaryDomain: z.string().trim().max(160).optional(),
+    contactEmail: z.string().trim().email().max(255).optional(),
+    externalTenantId: z.string().trim().min(1).max(120).optional(),
+    name: z.string().trim().min(2).max(120).optional(),
+    slug: z.string().trim().min(2).max(80).optional(),
+    accountType: z.enum(["individual", "business"]).default("business"),
+    plan: z
+      .object({
+        planType: z.string().trim().min(1).max(40).default("free"),
+        maxUsers: z.number().int().min(1).max(10000).default(1),
+        maxMailboxes: z.number().int().min(1).max(10000).default(4),
+        maxAttachmentSizeMb: z.number().int().min(1).max(100).default(15),
+        features: z.array(z.string()).optional(),
+        expiresAt: isoDateTimeOrNullSchema,
+      })
+      .optional(),
   })
+  .refine((data) => Boolean(data.organizationName || data.name), {
+    message: "organizationName (or name) is required.",
+    path: ["organizationName"],
+  });
+
+const statusUpdateSchema = z.object({
+  status: z.enum(["active", "suspended", "grace_period", "deactivated"]),
+  reason: z.string().trim().max(300).nullable().optional(),
+  sourceVersion: z.number().int().min(1).optional(),
+  effectiveAt: isoDateTimeOrNullSchema,
+  occurredAt: isoDateTimeOrNullSchema,
+  updatedAt: isoDateTimeOrNullSchema,
+});
+
+const licenceFieldsShape = {
+  licenceKey: z.string().trim().min(4).max(128).nullable().optional(),
+  licenceId: z.string().trim().min(1).max(128).nullable().optional(),
+  planCode: z.string().trim().min(1).max(40).optional(),
+  planType: z.string().trim().min(1).max(40).optional(),
+  status: subscriptionStatusSchema.optional(),
+  licenseStatus: subscriptionStatusSchema.optional(),
+  version: z.number().int().min(1).optional(),
+  sourceVersion: z.number().int().min(1).optional(),
+  maxPrimaryMailboxes: z.number().int().min(0).max(100000).nullable().optional(),
+  maxConnectedAccounts: z.number().int().min(0).max(100000).nullable().optional(),
+  maxTotalMailboxes: positiveIntOrNullSchema,
+  maxUsers: positiveIntOrNullSchema,
+  maxMailboxes: positiveIntOrNullSchema,
+  maxAttachmentSizeMb: z.number().int().min(1).max(100).nullable().optional(),
+  features: z.array(z.string()).optional(),
+  startsAt: isoDateTimeOrNullSchema,
+  expiresAt: isoDateTimeOrNullSchema,
+  renewedAt: isoDateTimeOrNullSchema,
+  revokedAt: isoDateTimeOrNullSchema,
+  revocationReason: z.string().trim().max(400).nullable().optional(),
+  gracePeriodEndsAt: isoDateTimeOrNullSchema,
+  signature: z.string().trim().max(256).nullable().optional(),
+  entitlement: z.record(z.string(), z.unknown()).optional(),
+  eventId: z.string().trim().min(1).max(160).optional(),
+  eventType: z.string().trim().min(1).max(80).optional(),
+  forceReconcile: z.boolean().optional(),
+};
+
+const subscriptionUpdateSchema = z
+  .object(licenceFieldsShape)
   .refine(
     (data) =>
       Boolean(
         data.planCode ||
           data.planType ||
+          data.licenceKey ||
           (typeof data.entitlement?.planCode === "string" &&
             data.entitlement.planCode.trim()) ||
           (typeof data.entitlement?.planType === "string" &&
@@ -178,6 +198,34 @@ const subscriptionUpdateSchema = z
       path: ["planCode"],
     }
   );
+
+const singleLicenceSyncSchema = z.object({
+  ...licenceFieldsShape,
+  licenceKey: z.string().trim().min(4).max(128),
+});
+
+const platformEventSchema = z.object({
+  ...licenceFieldsShape,
+  eventId: z.string().trim().min(1).max(160).optional(),
+  eventType: z.enum(SUPPORTED_PLATFORM_EVENTS),
+  tenantId: z.string().trim().min(1).max(120).nullable().optional(),
+  externalTenantId: z.string().trim().min(1).max(120).nullable().optional(),
+  occurredAt: isoDateTimeOrNullSchema,
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+
+const reconcileSchema = z.object({
+  tenant: z
+    .object({
+      status: z.enum(["active", "suspended", "grace_period", "deactivated"]).optional(),
+      reason: z.string().trim().max(300).nullable().optional(),
+    })
+    .optional(),
+  subscription: z.record(z.string(), z.unknown()).optional(),
+  licence: z.record(z.string(), z.unknown()).optional(),
+  entitlement: z.record(z.string(), z.unknown()).optional(),
+  forceReconcile: z.boolean().default(true),
+});
 
 const usageSyncSchema = z.object({
   userCount: z.number().int().min(0).max(1_000_000).optional(),
@@ -190,7 +238,7 @@ const validateLicenceSchema = z.object({
   licenceKey: z.string().trim().min(4).max(128),
   tenantId: z.string().trim().min(1).max(120).optional(),
   status: z.string().trim().min(1).max(40).optional(),
-  expiresAt: z.string().datetime().nullable().optional(),
+  expiresAt: isoDateTimeOrNullSchema,
   signature: z.string().trim().max(256).optional(),
   entitlement: z.record(z.string(), z.unknown()).optional(),
 });
@@ -240,22 +288,20 @@ platformRouter.post(
         const existing = await store.findTenantByExternalId(externalId);
         if (existing) {
           if (isMailcoreContract) {
-            const { entitlement, usage } = await getTenantEntitlementAndUsage(
-              existing.id
-            );
+            const [{ entitlement, usage }, storedLicence] = await Promise.all([
+              getTenantEntitlementAndUsage(existing.id),
+              store.findLicenceByTenantId(existing.id),
+            ]);
             const signedEntitlement = buildSignedPlatformEntitlement(
               entitlement,
               externalId
             );
-            const licence = buildSignedLicence(
-              externalId,
-              entitlement.licenseStatus,
-              entitlement.expiresAt
-            );
+            const licence = formatLicenceResponse(storedLicence, entitlement, externalId);
             const responseBody = {
               idempotent: true,
               tenant: {
                 id: existing.id,
+                internalTenantId: existing.id,
                 tenantId: externalId,
                 externalTenantId: externalId,
                 name: existing.name,
@@ -287,7 +333,8 @@ platformRouter.post(
           res.status(409).json({
             error: "Tenant with this externalTenantId already exists.",
             code: "TENANT_EXISTS",
-            tenantId: existing.id,
+            tenantId: existing.externalTenantId || existing.id,
+            internalTenantId: existing.id,
           });
           return;
         }
@@ -314,19 +361,18 @@ platformRouter.post(
           verifiedAt: now,
           expiresAt: input.plan.expiresAt ? new Date(input.plan.expiresAt) : null,
           gracePeriodEndsAt: defaultGraceEndDate(now),
+          externalTenantId: externalId,
+          lastSyncStatus: "synced",
+          lastSyncedAt: now,
+          authoritativeSource: "mailcore",
         });
       } else {
         await store.getOrCreateEntitlement(tenant.id);
       }
 
-      const { entitlement, usage } = await getTenantEntitlementAndUsage(
-        tenant.id
-      );
-      const extKey = tenant.externalTenantId || tenant.id;
-      const signedEntitlement = buildSignedPlatformEntitlement(
-        entitlement,
-        extKey
-      );
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+      const extKey = canonicalTenantIdOf(tenant);
+      const signedEntitlement = buildSignedPlatformEntitlement(entitlement, extKey);
       const licence = buildSignedLicence(
         extKey,
         entitlement.licenseStatus,
@@ -337,6 +383,7 @@ platformRouter.post(
         idempotent: false,
         tenant: {
           id: tenant.id,
+          internalTenantId: tenant.id,
           tenantId: extKey,
           externalTenantId: tenant.externalTenantId,
           name: tenant.name,
@@ -372,6 +419,7 @@ platformRouter.post(
         outcome: "success",
         metadata: {
           issuer: caller.issuer,
+          externalTenantId: tenant.externalTenantId,
           planType: entitlement.planType,
           primaryDomain: input.primaryDomain ?? null,
         },
@@ -384,7 +432,7 @@ platformRouter.post(
   }
 );
 
-// Fetch tenant summary, subscription, licence, and signed entitlement
+// Fetch tenant summary, subscription, authoritative licence, and signed entitlement
 platformRouter.get(
   "/tenants/:tenantId",
   requirePlatformAuth("platform:tenants:read"),
@@ -393,22 +441,19 @@ platformRouter.get(
       const caller = req.platformCaller!;
       const tenant = await resolveTenant(req.params.tenantId);
       if (!tenant) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        res.status(404).json({
+          error: "Tenant not found.",
+          code: "TENANT_NOT_FOUND",
+        });
         return;
       }
-      const { entitlement, usage } = await getTenantEntitlementAndUsage(
-        tenant.id
-      );
-      const extKey = tenant.externalTenantId || tenant.id;
-      const signedEntitlement = buildSignedPlatformEntitlement(
-        entitlement,
-        extKey
-      );
-      const licence = buildSignedLicence(
-        extKey,
-        entitlement.licenseStatus,
-        entitlement.expiresAt
-      );
+      const [{ entitlement, usage }, storedLicence] = await Promise.all([
+        getTenantEntitlementAndUsage(tenant.id),
+        store.findLicenceByTenantId(tenant.id),
+      ]);
+      const extKey = canonicalTenantIdOf(tenant);
+      const signedEntitlement = buildSignedPlatformEntitlement(entitlement, extKey);
+      const licence = formatLicenceResponse(storedLicence, entitlement, extKey);
 
       await store.recordPlatformEvent({
         jti: caller.jti,
@@ -426,6 +471,7 @@ platformRouter.get(
       res.json({
         tenant: {
           id: tenant.id,
+          internalTenantId: tenant.id,
           tenantId: extKey,
           externalTenantId: tenant.externalTenantId,
           name: tenant.name,
@@ -445,6 +491,9 @@ platformRouter.get(
           version: entitlement.sourceVersion,
           expiresAt: entitlement.expiresAt,
           gracePeriodEndsAt: entitlement.gracePeriodEndsAt,
+          lastSyncStatus: entitlement.lastSyncStatus,
+          lastSyncedAt: entitlement.lastSyncedAt,
+          authoritativeSource: entitlement.authoritativeSource,
         },
         licence,
         entitlement: signedEntitlement,
@@ -465,7 +514,7 @@ platformRouter.patch(
       const caller = req.platformCaller!;
       const existing = await resolveTenant(req.params.tenantId);
       if (!existing) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        res.status(404).json({ error: "Tenant not found.", code: "TENANT_NOT_FOUND" });
         return;
       }
 
@@ -531,7 +580,7 @@ platformRouter.patch(
         input.reason ?? null
       );
       if (!updated) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        res.status(404).json({ error: "Tenant not found.", code: "TENANT_NOT_FOUND" });
         return;
       }
 
@@ -551,16 +600,19 @@ platformRouter.patch(
           `Your workspace status was updated to ${input.status.replace("_", " ")}.`,
       });
 
-      const extKey = updated.externalTenantId || updated.id;
+      const extKey = canonicalTenantIdOf(updated);
       const responseBody = {
         tenant: {
           id: updated.id,
+          internalTenantId: updated.id,
           tenantId: extKey,
+          externalTenantId: updated.externalTenantId,
           status: updated.status,
           suspensionReason: updated.suspensionReason,
           updatedAt: updated.updatedAt.toISOString(),
         },
-        tenantId: updated.id,
+        tenantId: extKey,
+        internalTenantId: updated.id,
         status: updated.status,
         suspensionReason: updated.suspensionReason,
         updatedAt: updated.updatedAt.toISOString(),
@@ -596,7 +648,7 @@ platformRouter.patch(
   }
 );
 
-// Synchronize signed subscription plan & entitlements
+// Synchronize signed subscription plan, licence & entitlements
 platformRouter.put(
   "/tenants/:tenantId/subscription",
   requirePlatformAuth("platform:subscriptions:write"),
@@ -626,7 +678,6 @@ platformRouter.put(
         throw parsed.error;
       }
       const input = parsed.data;
-      const entObj = input.entitlement ?? {};
 
       if (input.signature && input.entitlement) {
         const validSig = verifyPayloadHmac(input.entitlement, input.signature);
@@ -642,6 +693,8 @@ platformRouter.put(
           await store.recordPlatformEvent({
             jti: caller.jti,
             idempotencyKey: caller.idempotencyKey,
+            eventId: input.eventId ?? null,
+            eventType: input.eventType ?? "subscription.changed",
             tenantId: tenant.id,
             endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
             method: "PUT",
@@ -656,160 +709,69 @@ platformRouter.put(
         }
       }
 
-      const existing = await store.getOrCreateEntitlement(tenant.id);
-      const suppliedVersion =
-        input.sourceVersion ??
-        input.version ??
-        (typeof entObj.sourceVersion === "number"
-          ? entObj.sourceVersion
-          : typeof entObj.version === "number"
-            ? entObj.version
-            : undefined);
-      const nextVersion = suppliedVersion ?? existing.sourceVersion + 1;
-      if (suppliedVersion !== undefined && suppliedVersion < existing.sourceVersion) {
-        console.warn("[platform-api] subscription sync stale version", {
-          tenantId: tenant.id,
-          suppliedVersion,
-          currentVersion: existing.sourceVersion,
+      let syncOutcome;
+      try {
+        syncOutcome = await applyAuthoritativeLicenceToTenant({
+          tenant,
+          input,
+          eventType: input.eventType ?? "subscription.changed",
+          eventId: input.eventId ?? null,
+          forceReconcile: input.forceReconcile,
         });
-        const conflictBody = {
-          error: "Stale entitlement version ignored.",
-          code: "STALE_VERSION",
-          currentVersion: existing.sourceVersion,
-        };
-        await store.recordPlatformEvent({
-          jti: caller.jti,
-          idempotencyKey: caller.idempotencyKey,
-          tenantId: tenant.id,
-          endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
-          method: "PUT",
-          issuer: caller.issuer,
-          status: "rejected",
-          responseCode: 409,
-          responseBody: conflictBody,
-          requestTimestamp: caller.issuedAt,
-        });
-        res.status(409).json(conflictBody);
-        return;
+      } catch (err) {
+        if (err instanceof LicenceSyncError) {
+          const conflictBody = {
+            error: err.message,
+            code: err.code,
+            ...(err.details ?? {}),
+          };
+          console.warn("[platform-api] subscription sync rejected", {
+            tenantId: tenant.id,
+            code: err.code,
+            status: err.statusCode,
+          });
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            eventId: input.eventId ?? null,
+            eventType: input.eventType ?? "subscription.changed",
+            tenantId: tenant.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
+            method: "PUT",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: err.statusCode,
+            responseBody: conflictBody,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(err.statusCode).json(conflictBody);
+          return;
+        }
+        throw err;
       }
 
-      const targetPlan = String(
-        input.planCode ??
-          input.planType ??
-          entObj.planCode ??
-          entObj.planType
-      );
-      const defaults = getPlanDefaults(targetPlan);
-      const rawStatus =
-        input.status ??
-        input.licenseStatus ??
-        (typeof entObj.licenseStatus === "string"
-          ? entObj.licenseStatus
-          : typeof entObj.status === "string"
-            ? entObj.status
-            : undefined);
-      const nextStatus = normalizeLicenseStatus(rawStatus);
-
-      const asPositiveInt = (v: unknown): number | undefined =>
-        typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
-
-      const resolvedMaxUsers =
-        input.maxUsers === null
-          ? 10000
-          : (input.maxUsers ?? asPositiveInt(entObj.maxUsers) ?? defaults.maxUsers);
-
-      const combinedMailboxes =
-        typeof input.maxPrimaryMailboxes === "number" ||
-        typeof input.maxConnectedAccounts === "number"
-          ? (input.maxPrimaryMailboxes ?? 1) + (input.maxConnectedAccounts ?? 0)
-          : undefined;
-
-      const resolvedMaxMailboxes =
-        input.maxMailboxes === null ||
-        input.maxTotalMailboxes === null ||
-        (input.maxMailboxes === undefined &&
-          input.maxTotalMailboxes === undefined &&
-          (input.maxPrimaryMailboxes === null ||
-            input.maxConnectedAccounts === null))
-          ? 10000
-          : (input.maxMailboxes ??
-            input.maxTotalMailboxes ??
-            (combinedMailboxes && combinedMailboxes > 0
-              ? combinedMailboxes
-              : undefined) ??
-            asPositiveInt(entObj.maxTotalMailboxes) ??
-            asPositiveInt(entObj.maxMailboxes) ??
-            defaults.maxMailboxes);
-
-      const resolvedMaxAttachmentSizeMb =
-        input.maxAttachmentSizeMb === null
-          ? defaults.maxAttachmentSizeMb
-          : (input.maxAttachmentSizeMb ??
-            asPositiveInt(entObj.maxAttachmentSizeMb) ??
-            defaults.maxAttachmentSizeMb);
-
-      const resolvedFeatures =
-        input.features ??
-        (Array.isArray(entObj.features) &&
-        entObj.features.every((f) => typeof f === "string")
-          ? (entObj.features as string[])
-          : defaults.features);
-
-      const now = new Date();
-      const rawExpiresAt =
-        input.expiresAt !== undefined
-          ? input.expiresAt
-          : typeof entObj.expiresAt === "string" || entObj.expiresAt === null
-            ? (entObj.expiresAt as string | null)
-            : undefined;
-      const parsedExpiresAt =
-        rawExpiresAt !== undefined
-          ? rawExpiresAt
-            ? new Date(rawExpiresAt)
-            : null
-          : existing.expiresAt;
-      const expiresAt =
-        parsedExpiresAt && !Number.isNaN(parsedExpiresAt.getTime())
-          ? parsedExpiresAt
-          : rawExpiresAt === null
-            ? null
-            : existing.expiresAt;
-
-      const gracePeriodEndsAt = input.gracePeriodEndsAt
-        ? new Date(input.gracePeriodEndsAt)
-        : defaultGraceEndDate(expiresAt ?? now);
-
-      await store.upsertEntitlement(tenant.id, {
-        planType: defaults.planType,
-        maxUsers: resolvedMaxUsers,
-        maxMailboxes: resolvedMaxMailboxes,
-        maxAttachmentSizeMb: resolvedMaxAttachmentSizeMb,
-        features: resolvedFeatures,
-        licenseStatus: nextStatus,
-        sourceVersion: nextVersion,
-        verifiedAt: now,
-        expiresAt,
-        gracePeriodEndsAt,
-      });
-
-      const { entitlement, usage } = await getTenantEntitlementAndUsage(
-        tenant.id
-      );
-      const extKey = tenant.externalTenantId || tenant.id;
-      const signedEntitlement = buildSignedPlatformEntitlement(
-        entitlement,
-        extKey
-      );
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+      const extKey = canonicalTenantIdOf(tenant);
+      const signedEntitlement = buildSignedPlatformEntitlement(entitlement, extKey);
+      const licenceResponse = formatLicenceResponse(syncOutcome.licence, entitlement, extKey);
 
       await notifyTenant({
         tenantId: tenant.id,
         category: "subscription",
-        title: "Subscription Updated",
-        message: `Your plan is now ${entitlement.planType} with up to ${entitlement.maxMailboxes} connected email accounts.`,
+        title:
+          entitlement.licenseStatus === "revoked"
+            ? "Workspace Licence Revoked"
+            : "Subscription Updated",
+        message:
+          entitlement.licenseStatus === "revoked"
+            ? entitlement.revocationReason || "Your workspace licence has been revoked."
+            : `Your plan is now ${entitlement.planType} with up to ${entitlement.maxMailboxes} connected email accounts.`,
       });
 
       const responseBody = {
-        tenantId: tenant.id,
+        tenantId: extKey,
+        internalTenantId: tenant.id,
+        externalTenantId: tenant.externalTenantId,
         subscription: {
           planCode: entitlement.planType,
           status: entitlement.licenseStatus,
@@ -819,7 +781,10 @@ platformRouter.put(
           version: entitlement.sourceVersion,
           expiresAt: entitlement.expiresAt,
           gracePeriodEndsAt: entitlement.gracePeriodEndsAt,
+          lastSyncStatus: entitlement.lastSyncStatus,
+          lastSyncedAt: entitlement.lastSyncedAt,
         },
+        licence: licenceResponse,
         entitlement: signedEntitlement,
         usage,
       };
@@ -827,6 +792,8 @@ platformRouter.put(
       await store.recordPlatformEvent({
         jti: caller.jti,
         idempotencyKey: caller.idempotencyKey,
+        eventId: input.eventId ?? null,
+        eventType: input.eventType ?? "subscription.changed",
         tenantId: tenant.id,
         endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/subscription`,
         method: "PUT",
@@ -846,6 +813,8 @@ platformRouter.put(
         outcome: "success",
         metadata: {
           planType: entitlement.planType,
+          licenseStatus: entitlement.licenseStatus,
+          licenceKey: entitlement.licenceKey ?? null,
           maxUsers: entitlement.maxUsers,
           maxMailboxes: entitlement.maxMailboxes,
           sourceVersion: entitlement.sourceVersion,
@@ -853,6 +822,710 @@ platformRouter.put(
       });
 
       res.json(responseBody);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Single-licence read for a tenant
+platformRouter.get(
+  "/tenants/:tenantId/licence",
+  requirePlatformAuth("platform:tenants:read"),
+  async (req, res, next) => {
+    try {
+      const caller = req.platformCaller!;
+      const tenant = await resolveTenant(req.params.tenantId);
+      if (!tenant) {
+        res.status(404).json({ error: "Tenant not found.", code: "TENANT_NOT_FOUND" });
+        return;
+      }
+      const [{ entitlement }, storedLicence] = await Promise.all([
+        getTenantEntitlementAndUsage(tenant.id),
+        store.findLicenceByTenantId(tenant.id),
+      ]);
+      const extKey = canonicalTenantIdOf(tenant);
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        tenantId: tenant.id,
+        endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/licence`,
+        method: "GET",
+        issuer: caller.issuer,
+        status: "processed",
+        responseCode: 200,
+        responseBody: null,
+        requestTimestamp: caller.issuedAt,
+      });
+      res.json({
+        tenantId: extKey,
+        internalTenantId: tenant.id,
+        licence: storedLicence ? toPublicTenantLicence(storedLicence) : null,
+        entitlement: buildSignedPlatformEntitlement(entitlement, extKey),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Direct single-licence synchronization endpoint for a tenant (no full tenant resync required)
+platformRouter.put(
+  "/tenants/:tenantId/licence",
+  requirePlatformAuth("platform:subscriptions:write"),
+  async (req, res, next) => {
+    try {
+      const caller = req.platformCaller!;
+      const tenant = await resolveTenant(req.params.tenantId);
+      if (!tenant) {
+        console.warn("[platform-api] licence sync tenant not found", {
+          tenantParam: req.params.tenantId,
+          code: "TENANT_NOT_FOUND",
+        });
+        res.status(404).json({
+          error:
+            "Tenant not found for this tenantId. Provision the tenant first via POST /api/v1/platform/tenants or link its externalTenantId.",
+          code: "TENANT_NOT_FOUND",
+        });
+        return;
+      }
+
+      const input = singleLicenceSyncSchema.parse(req.body);
+
+      if (input.signature && input.entitlement) {
+        const validSig = verifyPayloadHmac(input.entitlement, input.signature);
+        if (!validSig) {
+          const sigError = {
+            error: "Signed licence HMAC signature verification failed.",
+            code: "INVALID_ENTITLEMENT_SIGNATURE",
+          };
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            eventId: input.eventId ?? null,
+            eventType: input.eventType ?? "licence.updated",
+            tenantId: tenant.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/licence`,
+            method: "PUT",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: 401,
+            responseBody: sigError,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(401).json(sigError);
+          return;
+        }
+      }
+
+      let syncOutcome;
+      try {
+        syncOutcome = await applyAuthoritativeLicenceToTenant({
+          tenant,
+          input,
+          eventType: input.eventType ?? "licence.updated",
+          eventId: input.eventId ?? null,
+          forceReconcile: input.forceReconcile,
+        });
+      } catch (err) {
+        if (err instanceof LicenceSyncError) {
+          const conflictBody = {
+            error: err.message,
+            code: err.code,
+            ...(err.details ?? {}),
+          };
+          await store.recordPlatformEvent({
+            jti: caller.jti,
+            idempotencyKey: caller.idempotencyKey,
+            eventId: input.eventId ?? null,
+            eventType: input.eventType ?? "licence.updated",
+            tenantId: tenant.id,
+            endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/licence`,
+            method: "PUT",
+            issuer: caller.issuer,
+            status: "rejected",
+            responseCode: err.statusCode,
+            responseBody: conflictBody,
+            requestTimestamp: caller.issuedAt,
+          });
+          res.status(err.statusCode).json(conflictBody);
+          return;
+        }
+        throw err;
+      }
+
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+      const extKey = canonicalTenantIdOf(tenant);
+      const responseBody = {
+        ok: true,
+        tenantId: extKey,
+        internalTenantId: tenant.id,
+        licence: syncOutcome.licence ? toPublicTenantLicence(syncOutcome.licence) : null,
+        entitlement: buildSignedPlatformEntitlement(entitlement, extKey),
+        usage,
+      };
+
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        eventId: input.eventId ?? null,
+        eventType: input.eventType ?? "licence.updated",
+        tenantId: tenant.id,
+        endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/licence`,
+        method: "PUT",
+        issuer: caller.issuer,
+        status: "processed",
+        responseCode: 200,
+        responseBody,
+        requestTimestamp: caller.issuedAt,
+      });
+
+      await recordAudit({
+        tenantId: tenant.id,
+        actorType: "platform_admin",
+        action: "platform.licence_synced",
+        resourceType: "tenant_licence",
+        resourceId: entitlement.licenceKey ?? tenant.id,
+        outcome: "success",
+        metadata: {
+          licenceKey: entitlement.licenceKey ?? null,
+          licenceId: entitlement.licenceId ?? null,
+          status: entitlement.licenseStatus,
+          planType: entitlement.planType,
+          sourceVersion: entitlement.sourceVersion,
+        },
+      });
+
+      res.json(responseBody);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Event-driven platform webhook/sync endpoint supporting all 9 Mailcore licence & subscription events
+async function handlePlatformEvent(
+  req: import("express").Request,
+  res: import("express").Response,
+  next: import("express").NextFunction
+) {
+  try {
+    const caller = req.platformCaller!;
+    const parsed = platformEventSchema.parse(req.body);
+    const mergedPayload = (parsed.payload ?? {}) as Record<string, unknown>;
+
+    // Event-level idempotency (in addition to jti and X-Idempotency-Key)
+    if (parsed.eventId) {
+      const prevEvent = await store.findPlatformEventByEventId(parsed.eventId);
+      if (prevEvent && prevEvent.responseBody) {
+        res.setHeader("X-Idempotent-Replay", "true");
+        res.status(prevEvent.responseCode).json({
+          ...prevEvent.responseBody,
+          idempotent: true,
+        });
+        return;
+      }
+    }
+
+    const rawTenantId =
+      parsed.tenantId ??
+      parsed.externalTenantId ??
+      (typeof mergedPayload.tenantId === "string" ? mergedPayload.tenantId : null) ??
+      (typeof mergedPayload.externalTenantId === "string"
+        ? mergedPayload.externalTenantId
+        : null) ??
+      null;
+
+    const rawLicenceKey =
+      parsed.licenceKey ??
+      (typeof mergedPayload.licenceKey === "string" ? mergedPayload.licenceKey : null) ??
+      null;
+    const rawLicenceId =
+      parsed.licenceId ??
+      (typeof mergedPayload.licenceId === "string" ? mergedPayload.licenceId : null) ??
+      null;
+
+    const eventInput = {
+      licenceKey: rawLicenceKey,
+      licenceId: rawLicenceId,
+      planCode:
+        parsed.planCode ??
+        (typeof mergedPayload.planCode === "string" ? mergedPayload.planCode : undefined),
+      planType:
+        parsed.planType ??
+        (typeof mergedPayload.planType === "string" ? mergedPayload.planType : undefined),
+      status:
+        parsed.status ??
+        (typeof mergedPayload.status === "string" ? mergedPayload.status : undefined),
+      licenseStatus:
+        parsed.licenseStatus ??
+        (typeof mergedPayload.licenseStatus === "string"
+          ? mergedPayload.licenseStatus
+          : undefined),
+      version:
+        parsed.version ??
+        (typeof mergedPayload.version === "number" ? mergedPayload.version : undefined),
+      sourceVersion:
+        parsed.sourceVersion ??
+        (typeof mergedPayload.sourceVersion === "number"
+          ? mergedPayload.sourceVersion
+          : undefined),
+      maxUsers:
+        parsed.maxUsers !== undefined
+          ? parsed.maxUsers
+          : (mergedPayload.maxUsers as number | null | undefined),
+      maxMailboxes:
+        parsed.maxMailboxes !== undefined
+          ? parsed.maxMailboxes
+          : (mergedPayload.maxMailboxes as number | null | undefined),
+      maxTotalMailboxes:
+        parsed.maxTotalMailboxes !== undefined
+          ? parsed.maxTotalMailboxes
+          : (mergedPayload.maxTotalMailboxes as number | null | undefined),
+      maxPrimaryMailboxes:
+        parsed.maxPrimaryMailboxes !== undefined
+          ? parsed.maxPrimaryMailboxes
+          : (mergedPayload.maxPrimaryMailboxes as number | null | undefined),
+      maxConnectedAccounts:
+        parsed.maxConnectedAccounts !== undefined
+          ? parsed.maxConnectedAccounts
+          : (mergedPayload.maxConnectedAccounts as number | null | undefined),
+      maxAttachmentSizeMb:
+        parsed.maxAttachmentSizeMb !== undefined
+          ? parsed.maxAttachmentSizeMb
+          : (mergedPayload.maxAttachmentSizeMb as number | null | undefined),
+      features:
+        parsed.features ??
+        (Array.isArray(mergedPayload.features)
+          ? (mergedPayload.features as string[])
+          : undefined),
+      startsAt:
+        parsed.startsAt !== undefined
+          ? parsed.startsAt
+          : (mergedPayload.startsAt as string | null | undefined),
+      expiresAt:
+        parsed.expiresAt !== undefined
+          ? parsed.expiresAt
+          : (mergedPayload.expiresAt as string | null | undefined),
+      renewedAt:
+        parsed.renewedAt !== undefined
+          ? parsed.renewedAt
+          : (mergedPayload.renewedAt as string | null | undefined),
+      revokedAt:
+        parsed.revokedAt !== undefined
+          ? parsed.revokedAt
+          : (mergedPayload.revokedAt as string | null | undefined),
+      revocationReason:
+        parsed.revocationReason !== undefined
+          ? parsed.revocationReason
+          : (mergedPayload.revocationReason as string | null | undefined),
+      gracePeriodEndsAt:
+        parsed.gracePeriodEndsAt !== undefined
+          ? parsed.gracePeriodEndsAt
+          : (mergedPayload.gracePeriodEndsAt as string | null | undefined),
+      signature:
+        parsed.signature ??
+        (typeof mergedPayload.signature === "string" ? mergedPayload.signature : null),
+      entitlement:
+        parsed.entitlement ??
+        (mergedPayload.entitlement && typeof mergedPayload.entitlement === "object"
+          ? (mergedPayload.entitlement as Record<string, unknown>)
+          : undefined),
+      eventId: parsed.eventId ?? null,
+      eventType: parsed.eventType,
+      forceReconcile: parsed.forceReconcile,
+    };
+
+    if (eventInput.signature && eventInput.entitlement) {
+      if (!verifyPayloadHmac(eventInput.entitlement, eventInput.signature)) {
+        const sigErr = {
+          error: "Signed entitlement HMAC signature verification failed.",
+          code: "INVALID_ENTITLEMENT_SIGNATURE",
+        };
+        await store.recordPlatformEvent({
+          jti: caller.jti,
+          idempotencyKey: caller.idempotencyKey,
+          eventId: parsed.eventId ?? null,
+          eventType: parsed.eventType,
+          endpoint: req.originalUrl || "/api/v1/platform/events",
+          method: "POST",
+          issuer: caller.issuer,
+          status: "rejected",
+          responseCode: 401,
+          responseBody: sigErr,
+          requestTimestamp: caller.issuedAt,
+        });
+        res.status(401).json(sigErr);
+        return;
+      }
+    }
+
+    // Unassigned licence.created event — save licence record so tenant can activate it via key!
+    if (!rawTenantId && rawLicenceKey && parsed.eventType === "licence.created") {
+      const defaults = getPlanDefaults(eventInput.planCode ?? eventInput.planType ?? "starter");
+      const status = normalizeLicenseStatus(
+        eventInput.status ?? eventInput.licenseStatus,
+        parsed.eventType
+      );
+      const now = new Date();
+      const maxUsers =
+        eventInput.maxUsers === null
+          ? 10000
+          : (eventInput.maxUsers ?? defaults.maxUsers);
+      const maxMailboxes =
+        eventInput.maxMailboxes === null || eventInput.maxTotalMailboxes === null
+          ? 10000
+          : (eventInput.maxMailboxes ??
+            eventInput.maxTotalMailboxes ??
+            defaults.maxMailboxes);
+
+      const saved = await store.upsertTenantLicence({
+        licenceKey: rawLicenceKey,
+        licenceId: rawLicenceId,
+        tenantId: null,
+        externalTenantId: null,
+        status,
+        planType: defaults.planType,
+        maxUsers,
+        maxMailboxes,
+        maxPrimaryMailboxes: eventInput.maxPrimaryMailboxes ?? Math.min(1, maxMailboxes),
+        maxConnectedAccounts:
+          eventInput.maxConnectedAccounts ??
+          Math.max(0, maxMailboxes - Math.min(1, maxMailboxes)),
+        maxAttachmentSizeMb:
+          eventInput.maxAttachmentSizeMb ?? defaults.maxAttachmentSizeMb,
+        features: eventInput.features ?? defaults.features,
+        startsAt: parseDateInput(eventInput.startsAt, null),
+        expiresAt: parseDateInput(eventInput.expiresAt, null),
+        renewedAt: parseDateInput(eventInput.renewedAt, null),
+        revokedAt: null,
+        revocationReason: null,
+        sourceVersion: eventInput.sourceVersion ?? eventInput.version ?? 1,
+        signature: eventInput.signature,
+        lastEventId: parsed.eventId ?? null,
+        lastEventType: parsed.eventType,
+        lastSyncStatus: "synced",
+        lastSyncError: null,
+        lastSyncedAt: now,
+      });
+
+      const responseBody = {
+        ok: true,
+        idempotent: false,
+        eventId: parsed.eventId ?? null,
+        eventType: parsed.eventType,
+        tenantId: null,
+        licence: toPublicTenantLicence(saved),
+      };
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        eventId: parsed.eventId ?? null,
+        eventType: parsed.eventType,
+        tenantId: null,
+        endpoint: req.originalUrl || "/api/v1/platform/events",
+        method: "POST",
+        issuer: caller.issuer,
+        status: "processed",
+        responseCode: 201,
+        responseBody,
+        requestTimestamp: caller.issuedAt,
+      });
+      res.status(201).json(responseBody);
+      return;
+    }
+
+    if (!rawTenantId) {
+      res.status(400).json({
+        error: "tenantId is required for this event type.",
+        code: "MISSING_TENANT_ID",
+      });
+      return;
+    }
+
+    const tenant = await resolveTenant(rawTenantId);
+    if (!tenant) {
+      console.warn("[platform-api] event tenant not found", {
+        eventType: parsed.eventType,
+        tenantParam: rawTenantId,
+        code: "TENANT_NOT_FOUND",
+      });
+      const errBody = {
+        error: "Tenant not found.",
+        code: "TENANT_NOT_FOUND",
+        tenantId: rawTenantId,
+      };
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        eventId: parsed.eventId ?? null,
+        eventType: parsed.eventType,
+        tenantId: null,
+        endpoint: req.originalUrl || "/api/v1/platform/events",
+        method: "POST",
+        issuer: caller.issuer,
+        status: "rejected",
+        responseCode: 404,
+        responseBody: errBody,
+        requestTimestamp: caller.issuedAt,
+      });
+      res.status(404).json(errBody);
+      return;
+    }
+
+    let syncOutcome;
+    try {
+      syncOutcome = await applyAuthoritativeLicenceToTenant({
+        tenant,
+        input: eventInput,
+        eventType: parsed.eventType,
+        eventId: parsed.eventId ?? null,
+        forceReconcile: parsed.forceReconcile,
+      });
+    } catch (err) {
+      if (err instanceof LicenceSyncError) {
+        const conflictBody = {
+          error: err.message,
+          code: err.code,
+          ...(err.details ?? {}),
+        };
+        await store.recordPlatformEvent({
+          jti: caller.jti,
+          idempotencyKey: caller.idempotencyKey,
+          eventId: parsed.eventId ?? null,
+          eventType: parsed.eventType,
+          tenantId: tenant.id,
+          endpoint: req.originalUrl || "/api/v1/platform/events",
+          method: "POST",
+          issuer: caller.issuer,
+          status: "rejected",
+          responseCode: err.statusCode,
+          responseBody: conflictBody,
+          requestTimestamp: caller.issuedAt,
+        });
+        res.status(err.statusCode).json(conflictBody);
+        return;
+      }
+      throw err;
+    }
+
+    const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+    const extKey = canonicalTenantIdOf(tenant);
+    const responseBody = {
+      ok: true,
+      idempotent: false,
+      eventId: parsed.eventId ?? null,
+      eventType: parsed.eventType,
+      tenantId: extKey,
+      internalTenantId: tenant.id,
+      licence: syncOutcome.licence ? toPublicTenantLicence(syncOutcome.licence) : null,
+      entitlement: buildSignedPlatformEntitlement(entitlement, extKey),
+      usage,
+    };
+
+    await store.recordPlatformEvent({
+      jti: caller.jti,
+      idempotencyKey: caller.idempotencyKey,
+      eventId: parsed.eventId ?? null,
+      eventType: parsed.eventType,
+      tenantId: tenant.id,
+      endpoint: req.originalUrl || "/api/v1/platform/events",
+      method: "POST",
+      issuer: caller.issuer,
+      status: "processed",
+      responseCode: 200,
+      responseBody,
+      requestTimestamp: caller.issuedAt,
+    });
+
+    await recordAudit({
+      tenantId: tenant.id,
+      actorType: "platform_admin",
+      action: `platform.event.${parsed.eventType}`,
+      resourceType: "tenant_licence",
+      resourceId: entitlement.licenceKey ?? tenant.id,
+      outcome: "success",
+      metadata: {
+        eventId: parsed.eventId ?? null,
+        status: entitlement.licenseStatus,
+        planType: entitlement.planType,
+        version: entitlement.sourceVersion,
+      },
+    });
+
+    await notifyTenant({
+      tenantId: tenant.id,
+      category: "subscription",
+      title:
+        entitlement.licenseStatus === "revoked"
+          ? "Workspace Licence Revoked"
+          : entitlement.licenseStatus === "suspended"
+            ? "Workspace Licence Suspended"
+            : "Subscription & Licence Updated",
+      message:
+        entitlement.licenseStatus === "revoked"
+          ? entitlement.revocationReason || "Your workspace licence has been revoked."
+          : `Workspace licence synchronized (${entitlement.planType} · ${entitlement.licenseStatus}).`,
+    });
+
+    res.status(200).json(responseBody);
+  } catch (err) {
+    next(err);
+  }
+}
+
+platformRouter.post(
+  "/events",
+  requirePlatformAuth("platform:subscriptions:write"),
+  handlePlatformEvent
+);
+
+platformRouter.post(
+  "/licences/events",
+  requirePlatformAuth("platform:subscriptions:write"),
+  handlePlatformEvent
+);
+
+// Authoritative reconciliation endpoint: updates tenant status & licence/entitlement independently
+platformRouter.post(
+  "/tenants/:tenantId/reconcile",
+  requirePlatformAuth("platform:subscriptions:write"),
+  async (req, res, next) => {
+    try {
+      const caller = req.platformCaller!;
+      const tenant = await resolveTenant(req.params.tenantId);
+      if (!tenant) {
+        res.status(404).json({
+          ok: false,
+          code: "TENANT_NOT_FOUND",
+          error: "Tenant not found.",
+          tenantSync: {
+            ok: false,
+            status: "not_found",
+            error: "Tenant not found for this tenantId.",
+          },
+          licenceSync: {
+            ok: false,
+            status: "skipped",
+            error: "Skipped because tenant could not be resolved.",
+          },
+        });
+        return;
+      }
+
+      const input = reconcileSchema.parse(req.body);
+      const extKey = canonicalTenantIdOf(tenant);
+      const nowIso = new Date().toISOString();
+
+      let currentTenant = tenant;
+      let tenantSync: Record<string, unknown> = {
+        ok: true,
+        status: tenant.status,
+        tenantId: extKey,
+        internalTenantId: tenant.id,
+        syncedAt: nowIso,
+        error: null,
+      };
+
+      if (input.tenant?.status) {
+        const updatedTenant = await store.updateTenantStatus(
+          tenant.id,
+          input.tenant.status,
+          input.tenant.reason ?? null
+        );
+        if (updatedTenant) {
+          currentTenant = updatedTenant;
+          if (
+            input.tenant.status === "suspended" ||
+            input.tenant.status === "deactivated"
+          ) {
+            await store.revokeAllTenantSessions(updatedTenant.id);
+          }
+          tenantSync = {
+            ok: true,
+            status: updatedTenant.status,
+            tenantId: extKey,
+            internalTenantId: updatedTenant.id,
+            syncedAt: updatedTenant.updatedAt.toISOString(),
+            error: null,
+          };
+        }
+      }
+
+      const mergedLicencePayload = {
+        ...(input.subscription ?? {}),
+        ...(input.entitlement ?? {}),
+        ...(input.licence ?? {}),
+      };
+
+      let licenceSync: Record<string, unknown>;
+      let syncedLicence: TenantLicenceRecord | null = null;
+      if (Object.keys(mergedLicencePayload).length > 0) {
+        try {
+          const outcome = await applyAuthoritativeLicenceToTenant({
+            tenant: currentTenant,
+            input: mergedLicencePayload,
+            eventType: "entitlement.updated",
+            forceReconcile: input.forceReconcile,
+          });
+          syncedLicence = outcome.licence;
+          licenceSync = {
+            ok: true,
+            status: outcome.entitlement.licenseStatus,
+            licenceKey: outcome.entitlement.licenceKey,
+            licenceId: outcome.entitlement.licenceId,
+            planType: outcome.entitlement.planType,
+            version: outcome.entitlement.sourceVersion,
+            syncedAt: new Date().toISOString(),
+            error: null,
+          };
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : "Licence reconciliation failed.";
+          licenceSync = {
+            ok: false,
+            status: "failed",
+            licenceKey: null,
+            error: message,
+            code: err instanceof LicenceSyncError ? err.code : "LICENCE_SYNC_FAILED",
+          };
+        }
+      } else {
+        licenceSync = {
+          ok: false,
+          status: "skipped",
+          licenceKey: null,
+          error: "No authoritative licence or subscription payload supplied.",
+        };
+      }
+
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+      const responseBody = {
+        ok: Boolean(tenantSync.ok && licenceSync.ok),
+        tenantId: extKey,
+        internalTenantId: tenant.id,
+        tenantSync,
+        licenceSync,
+        licence: formatLicenceResponse(syncedLicence, entitlement, extKey),
+        entitlement: buildSignedPlatformEntitlement(entitlement, extKey),
+        usage,
+      };
+
+      await store.recordPlatformEvent({
+        jti: caller.jti,
+        idempotencyKey: caller.idempotencyKey,
+        eventType: "entitlement.updated",
+        tenantId: tenant.id,
+        endpoint: `/api/v1/platform/tenants/${req.params.tenantId}/reconcile`,
+        method: "POST",
+        issuer: caller.issuer,
+        status: responseBody.ok ? "processed" : "failed",
+        responseCode: responseBody.ok ? 200 : 207,
+        responseBody,
+        requestTimestamp: caller.issuedAt,
+      });
+
+      res.status(responseBody.ok ? 200 : 207).json(responseBody);
     } catch (err) {
       next(err);
     }
@@ -868,13 +1541,12 @@ platformRouter.get(
       const caller = req.platformCaller!;
       const tenant = await resolveTenant(req.params.tenantId);
       if (!tenant) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        res.status(404).json({ error: "Tenant not found.", code: "TENANT_NOT_FOUND" });
         return;
       }
 
-      const { entitlement, usage } = await getTenantEntitlementAndUsage(
-        tenant.id
-      );
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
+      const extKey = canonicalTenantIdOf(tenant);
 
       await store.recordPlatformEvent({
         jti: caller.jti,
@@ -890,7 +1562,8 @@ platformRouter.get(
       });
 
       res.json({
-        tenantId: tenant.id,
+        tenantId: extKey,
+        internalTenantId: tenant.id,
         tenantStatus: tenant.status,
         planType: entitlement.planType,
         licenseEffectiveStatus: entitlement.effectiveStatus,
@@ -912,15 +1585,17 @@ platformRouter.post(
       const caller = req.platformCaller!;
       const tenant = await resolveTenant(req.params.tenantId);
       if (!tenant) {
-        res.status(404).json({ error: "Tenant not found.", code: "NOT_FOUND" });
+        res.status(404).json({ error: "Tenant not found.", code: "TENANT_NOT_FOUND" });
         return;
       }
 
       const metrics = usageSyncSchema.parse(req.body);
       const lastSyncedAt = new Date().toISOString();
+      const extKey = canonicalTenantIdOf(tenant);
       const responseBody = {
         ok: true,
-        tenantId: tenant.externalTenantId || tenant.id,
+        tenantId: extKey,
+        internalTenantId: tenant.id,
         lastSyncedAt,
       };
 
@@ -954,7 +1629,7 @@ platformRouter.post(
   }
 );
 
-// Verify licence key status and HMAC-SHA256 entitlement signature integrity
+// Verify licence key status against authoritative stored licences first, then HMAC/derived fallback
 platformRouter.post(
   "/licences/validate",
   requirePlatformAuth("platform:tenants:read"),
@@ -962,9 +1637,13 @@ platformRouter.post(
     try {
       const caller = req.platformCaller!;
       const input = validateLicenceSchema.parse(req.body);
+      const normalizedKey = input.licenceKey.trim().toUpperCase();
 
-      const tenant = input.tenantId ? await resolveTenant(input.tenantId) : null;
-      const extKey = tenant ? tenant.externalTenantId || tenant.id : input.tenantId ?? null;
+      const [tenant, storedLicence] = await Promise.all([
+        input.tenantId ? resolveTenant(input.tenantId) : Promise.resolve(null),
+        store.findLicenceByKey(normalizedKey),
+      ]);
+      const extKey = tenant ? canonicalTenantIdOf(tenant) : (input.tenantId ?? null);
 
       let signatureVerified = false;
       if (input.signature && input.entitlement) {
@@ -972,42 +1651,70 @@ platformRouter.post(
       } else if (input.signature && extKey) {
         signatureVerified = verifyPayloadHmac(
           {
-            licenceKey: input.licenceKey,
+            licenceKey: normalizedKey,
             tenantId: extKey,
             status: input.status ?? "active",
             expiresAt: input.expiresAt ?? null,
           },
           input.signature
         );
+      } else if (storedLicence) {
+        signatureVerified = !input.signature;
       } else if (extKey) {
-        // Confirm deterministic licence key matches the tenant when signature is omitted
-        signatureVerified = input.licenceKey === deriveLicenceKey(extKey);
+        signatureVerified = normalizedKey === deriveLicenceKey(extKey);
       }
 
       let status = "unknown";
       let valid = false;
-      if (tenant) {
+
+      if (storedLicence) {
+        const tenantMismatch = Boolean(
+          storedLicence.tenantId &&
+            ((tenant && storedLicence.tenantId !== tenant.id) ||
+              (!tenant && input.tenantId))
+        );
+        if (tenantMismatch) {
+          valid = false;
+          status = "tenant_mismatch";
+        } else if (
+          storedLicence.expiresAt &&
+          storedLicence.expiresAt.getTime() < Date.now()
+        ) {
+          valid = false;
+          status = "expired";
+        } else if (tenant) {
+          const { entitlement } = await getTenantEntitlementAndUsage(tenant.id);
+          status =
+            storedLicence.status === "revoked"
+              ? "revoked"
+              : entitlement.effectiveStatus;
+          valid =
+            (status === "active" || status === "grace_period") &&
+            (!input.signature || signatureVerified);
+        } else {
+          status = storedLicence.status;
+          valid =
+            (status === "active" || status === "grace_period") &&
+            (!input.signature || signatureVerified);
+        }
+      } else if (tenant) {
         const { entitlement } = await getTenantEntitlementAndUsage(tenant.id);
         status = entitlement.effectiveStatus;
         valid =
           status === "active" || status === "grace_period"
-            ? input.licenceKey === deriveLicenceKey(extKey || tenant.id) &&
+            ? normalizedKey === deriveLicenceKey(extKey || tenant.id) &&
               (!input.signature || signatureVerified)
             : false;
       } else if (input.tenantId) {
         if (input.signature && signatureVerified) {
-          valid = /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/i.test(
-            input.licenceKey
-          );
-          status = valid ? input.status ?? "active" : "invalid";
+          valid = LICENCE_KEY_RE.test(normalizedKey);
+          status = valid ? (input.status ?? "active") : "invalid";
         } else {
           valid = false;
           status = "not_found";
         }
       } else {
-        const formatOk = /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/i.test(
-          input.licenceKey
-        );
+        const formatOk = LICENCE_KEY_RE.test(normalizedKey);
         valid = formatOk && (!input.signature || signatureVerified);
         status = valid ? "active" : "invalid";
       }
@@ -1017,12 +1724,13 @@ platformRouter.post(
         status,
         signatureVerified,
         tenantId: extKey,
+        licenceKey: normalizedKey,
       };
 
       await store.recordPlatformEvent({
         jti: caller.jti,
         idempotencyKey: caller.idempotencyKey,
-        tenantId: tenant?.id ?? null,
+        tenantId: tenant?.id ?? storedLicence?.tenantId ?? null,
         endpoint: "/api/v1/platform/licences/validate",
         method: "POST",
         issuer: caller.issuer,
@@ -1057,7 +1765,11 @@ platformRouter.all("/tenants", methodNotAllowed(["POST"]));
 platformRouter.all("/tenants/:tenantId", methodNotAllowed(["GET"]));
 platformRouter.all("/tenants/:tenantId/status", methodNotAllowed(["PATCH"]));
 platformRouter.all("/tenants/:tenantId/subscription", methodNotAllowed(["PUT"]));
+platformRouter.all("/tenants/:tenantId/licence", methodNotAllowed(["GET", "PUT"]));
+platformRouter.all("/tenants/:tenantId/reconcile", methodNotAllowed(["POST"]));
 platformRouter.all("/tenants/:tenantId/usage", methodNotAllowed(["GET", "POST"]));
+platformRouter.all("/events", methodNotAllowed(["POST"]));
+platformRouter.all("/licences/events", methodNotAllowed(["POST"]));
 platformRouter.all("/licences/validate", methodNotAllowed(["POST"]));
 
 platformRouter.use((_req, res) => {

@@ -361,11 +361,70 @@ export const subscriptionEntitlements = pgTable(
     verifiedAt: timestamp("verified_at", { withTimezone: true }).defaultNow().notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     gracePeriodEndsAt: timestamp("grace_period_ends_at", { withTimezone: true }),
+    externalTenantId: text("external_tenant_id"),
+    licenceId: text("licence_id"),
+    licenceKey: text("licence_key"),
+    startsAt: timestamp("starts_at", { withTimezone: true }),
+    renewedAt: timestamp("renewed_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revocationReason: text("revocation_reason"),
+    lastSyncStatus: text("last_sync_status").notNull().default("never"),
+    lastSyncError: text("last_sync_error"),
+    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
+    lastEventId: text("last_event_id"),
+    lastEventType: text("last_event_type"),
+    authoritativeSource: text("authoritative_source").notNull().default("local_default"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex("subscription_entitlements_tenant_uidx").on(table.tenantId),
+    uniqueIndex("subscription_entitlements_licence_key_uidx").on(table.licenceKey),
     index("subscription_entitlements_plan_idx").on(table.planType),
+    index("subscription_entitlements_external_tenant_idx").on(table.externalTenantId),
+  ]
+);
+
+// ============================================================================
+// AUTHORITATIVE TENANT LICENCES (1 licence activates at most 1 tenant)
+// ============================================================================
+
+export const tenantLicences = pgTable(
+  "tenant_licences",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    licenceKey: text("licence_key").notNull(),
+    licenceId: text("licence_id"),
+    tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: "set null" }),
+    externalTenantId: text("external_tenant_id"),
+    status: text("status").notNull().default("active"),
+    planType: text("plan_type").notNull().default("free"),
+    maxUsers: integer("max_users").notNull().default(1),
+    maxMailboxes: integer("max_mailboxes").notNull().default(4),
+    maxPrimaryMailboxes: integer("max_primary_mailboxes"),
+    maxConnectedAccounts: integer("max_connected_accounts"),
+    maxAttachmentSizeMb: integer("max_attachment_size_mb").notNull().default(15),
+    features: jsonb("features").$type<string[]>().notNull().default([]),
+    startsAt: timestamp("starts_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    renewedAt: timestamp("renewed_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revocationReason: text("revocation_reason"),
+    sourceVersion: integer("source_version").notNull().default(1),
+    signature: text("signature"),
+    lastEventId: text("last_event_id"),
+    lastEventType: text("last_event_type"),
+    lastSyncStatus: text("last_sync_status").notNull().default("synced"),
+    lastSyncError: text("last_sync_error"),
+    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("tenant_licences_licence_key_uidx").on(table.licenceKey),
+    uniqueIndex("tenant_licences_licence_id_uidx").on(table.licenceId),
+    uniqueIndex("tenant_licences_tenant_uidx").on(table.tenantId),
+    index("tenant_licences_external_tenant_idx").on(table.externalTenantId),
+    index("tenant_licences_status_idx").on(table.status),
   ]
 );
 
@@ -428,6 +487,8 @@ export const platformIntegrationEvents = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     jti: text("jti").notNull(),
     idempotencyKey: text("idempotency_key").notNull(),
+    eventId: text("event_id"),
+    eventType: text("event_type"),
     tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: "set null" }),
     endpoint: text("endpoint").notNull(),
     method: text("method").notNull(),
@@ -441,6 +502,7 @@ export const platformIntegrationEvents = pgTable(
   (table) => [
     uniqueIndex("platform_events_jti_uidx").on(table.jti),
     uniqueIndex("platform_events_idempotency_uidx").on(table.idempotencyKey),
+    uniqueIndex("platform_events_event_id_uidx").on(table.eventId),
     index("platform_events_tenant_idx").on(table.tenantId),
   ]
 );

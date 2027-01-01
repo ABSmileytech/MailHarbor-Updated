@@ -137,6 +137,18 @@ export const config = {
     clientApiKeyId: () => process.env.CLIENT_API_KEY_ID?.trim() || "",
     clientApiSigningSecret: () =>
       process.env.CLIENT_API_SIGNING_SECRET?.trim() || "",
+    mailcoreApiBaseUrl: () =>
+      (process.env.MAILCORE_API_BASE_URL?.trim() || "").replace(/\/+$/, ""),
+    outboundPrivateKeyPem: () =>
+      (process.env.MAILHARBOR_PRIVATE_KEY_PEM?.trim() || "").replace(
+        /\\n/g,
+        "\n"
+      ),
+    outboundKeyId: () => process.env.MAILHARBOR_API_KEY_ID?.trim() || "",
+    outboundIssuer: () =>
+      process.env.MAILHARBOR_JWT_ISSUER?.trim() || "mailharbor-client-app",
+    outboundAudience: () =>
+      process.env.MAILHARBOR_JWT_AUDIENCE?.trim() || "mailcore-platform-api",
   },
   allowPrivateMailHosts: () => process.env.ALLOW_PRIVATE_MAIL_HOSTS === "true",
 };

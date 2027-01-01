@@ -14,11 +14,22 @@ import {
   assertFeatureEntitled,
   getTenantEntitlementAndUsage,
   PLAN_CATALOG,
+  toPublicTenantLicence,
 } from "../services/entitlement.ts";
+import {
+  LicenceSyncError,
+  applyAuthoritativeLicenceToTenant,
+} from "../services/licenceSync.ts";
+import {
+  fetchMailcoreTenantSnapshot,
+  isMailcorePullConfigured,
+  requestMailcoreLicenceActivation,
+} from "../services/mailcoreClient.ts";
 import { getPlatformMailerStatus } from "../services/platformMailer.ts";
 import { recordAudit } from "../services/audit.ts";
 import { notifyTenant } from "../services/notifications.ts";
 import type {
+  IndependentSyncResult,
   PublicMailboxAssignment,
   PublicWorkspaceInvitation,
   PublicWorkspaceMember,
@@ -60,9 +71,442 @@ const upsertAssignmentSchema = z.object({
   canManageFolders: z.boolean().default(false),
 });
 
+const activateLicenceSchema = z.object({
+  licenceKey: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine(
+      (v) => /^MC-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(v),
+      { message: "Enter a valid licence key (format: MC-XXXX-XXXX-XXXX-XXXX)." }
+    ),
+});
+
 workspaceRouter.get("/plans", (_req, res) => {
   res.json({ plans: PLAN_CATALOG });
 });
+
+// Tenant dashboard: read current canonical tenant identity, active licence & sync metadata
+workspaceRouter.get("/licence", requireWorkspaceAdmin, async (req, res, next) => {
+  try {
+    const { tenant } = req.auth!;
+    const [{ entitlement, usage }, licence] = await Promise.all([
+      getTenantEntitlementAndUsage(tenant.id),
+      store.findLicenceByTenantId(tenant.id),
+    ]);
+    res.json({
+      internalTenantId: tenant.id,
+      externalTenantId: tenant.externalTenantId,
+      canonicalTenantId: tenant.externalTenantId || tenant.id,
+      tenantStatus: tenant.status,
+      licence: licence ? toPublicTenantLicence(licence) : null,
+      entitlement,
+      usage,
+      mailcorePullConfigured: isMailcorePullConfigured(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Tenant dashboard: validate and activate a Mailcore-generated licence key (1 licence activates 1 tenant)
+workspaceRouter.post(
+  "/licence/activate",
+  requireWorkspaceAdmin,
+  async (req, res, next) => {
+    try {
+      const { tenant, user } = req.auth!;
+      const { licenceKey } = activateLicenceSchema.parse(req.body);
+      const canonicalTenantId = tenant.externalTenantId || tenant.id;
+
+      // First enforce 1-licence-to-1-tenant locally before any external call
+      const localExisting = await store.findLicenceByKey(licenceKey);
+      if (localExisting?.tenantId && localExisting.tenantId !== tenant.id) {
+        res.status(409).json({
+          error:
+            "This licence key is already activated on another workspace. One licence activates one tenant.",
+          code: "LICENCE_ALREADY_ASSIGNED",
+        });
+        return;
+      }
+
+      let activeTenant = tenant;
+
+      // When Mailcore pull API is configured, validate & claim authoritatively with Mailcore first
+      if (isMailcorePullConfigured()) {
+        const mcResult = await requestMailcoreLicenceActivation({
+          licenceKey,
+          canonicalTenantId,
+          internalTenantId: tenant.id,
+          organizationName: tenant.name,
+        });
+        if (!mcResult.ok || !mcResult.licence) {
+          await recordAudit({
+            tenantId: tenant.id,
+            actorUserId: user.id,
+            actorType: "user",
+            action: "workspace.licence_activation_failed",
+            resourceType: "tenant_licence",
+            resourceId: licenceKey,
+            outcome: "denied",
+            ipAddress: req.ip || null,
+            metadata: { code: mcResult.code ?? "MAILCORE_REJECTED" },
+          });
+          res.status(mcResult.status >= 400 && mcResult.status < 600 ? mcResult.status : 400).json({
+            error: mcResult.error || "Could not validate this licence key with Mailcore.",
+            code: mcResult.code || "LICENCE_ACTIVATION_FAILED",
+          });
+          return;
+        }
+
+        const remoteExtId =
+          mcResult.licence.externalTenantId || mcResult.licence.tenantId || null;
+        if (remoteExtId && !activeTenant.externalTenantId) {
+          activeTenant = await store.linkTenantExternalId(activeTenant.id, remoteExtId);
+        }
+
+        const outcome = await applyAuthoritativeLicenceToTenant({
+          tenant: activeTenant,
+          input: {
+            licenceKey: mcResult.licence.licenceKey,
+            licenceId: mcResult.licence.licenceId ?? undefined,
+            planCode: mcResult.licence.planCode,
+            planType: mcResult.licence.planType,
+            status: mcResult.licence.status,
+            maxUsers: mcResult.licence.maxUsers,
+            maxMailboxes: mcResult.licence.maxMailboxes,
+            maxTotalMailboxes: mcResult.licence.maxTotalMailboxes,
+            maxPrimaryMailboxes: mcResult.licence.maxPrimaryMailboxes,
+            maxConnectedAccounts: mcResult.licence.maxConnectedAccounts,
+            maxAttachmentSizeMb: mcResult.licence.maxAttachmentSizeMb,
+            features: mcResult.licence.features,
+            startsAt: mcResult.licence.startsAt,
+            expiresAt: mcResult.licence.expiresAt,
+            renewedAt: mcResult.licence.renewedAt,
+            revokedAt: mcResult.licence.revokedAt,
+            revocationReason: mcResult.licence.revocationReason,
+            version: mcResult.licence.version,
+            sourceVersion: mcResult.licence.sourceVersion,
+            signature: mcResult.licence.signature,
+          },
+          eventType: "licence.assigned",
+          forceReconcile: true,
+        });
+
+        const { entitlement, usage } = await getTenantEntitlementAndUsage(activeTenant.id);
+        await recordAudit({
+          tenantId: activeTenant.id,
+          actorUserId: user.id,
+          actorType: "user",
+          action: "workspace.licence_activated",
+          resourceType: "tenant_licence",
+          resourceId: licenceKey,
+          outcome: "success",
+          ipAddress: req.ip || null,
+          metadata: { source: "mailcore_api", planType: entitlement.planType },
+        });
+        await notifyTenant({
+          tenantId: activeTenant.id,
+          category: "subscription",
+          title: "Licence Activated",
+          message: `Licence ${licenceKey} activated (${entitlement.planType} plan).`,
+        });
+        res.json({
+          ok: true,
+          source: "mailcore_api",
+          externalTenantId: activeTenant.externalTenantId,
+          canonicalTenantId: activeTenant.externalTenantId || activeTenant.id,
+          licence: outcome.licence ? toPublicTenantLicence(outcome.licence) : null,
+          entitlement,
+          usage,
+        });
+        return;
+      }
+
+      // Otherwise validate & atomically claim from Mailcore-synced local licence inventory
+      let claimed;
+      try {
+        claimed = await store.claimLicenceForTenant(
+          licenceKey,
+          activeTenant.id,
+          activeTenant.externalTenantId
+        );
+      } catch (err) {
+        const e = err as Error & { code?: string; statusCode?: number };
+        if (e.code && e.statusCode) {
+          await recordAudit({
+            tenantId: activeTenant.id,
+            actorUserId: user.id,
+            actorType: "user",
+            action: "workspace.licence_activation_failed",
+            resourceType: "tenant_licence",
+            resourceId: licenceKey,
+            outcome: "denied",
+            ipAddress: req.ip || null,
+            metadata: { code: e.code },
+          });
+          res.status(e.statusCode).json({ error: e.message, code: e.code });
+          return;
+        }
+        throw err;
+      }
+
+      if (claimed.externalTenantId && !activeTenant.externalTenantId) {
+        try {
+          activeTenant = await store.linkTenantExternalId(
+            activeTenant.id,
+            claimed.externalTenantId
+          );
+        } catch {
+          // Leave existing externalTenantId intact if already bound elsewhere
+        }
+      }
+
+      const outcome = await applyAuthoritativeLicenceToTenant({
+        tenant: activeTenant,
+        input: {
+          licenceKey: claimed.licenceKey,
+          licenceId: claimed.licenceId,
+          planType: claimed.planType,
+          status: claimed.status,
+          maxUsers: claimed.maxUsers,
+          maxMailboxes: claimed.maxMailboxes,
+          maxPrimaryMailboxes: claimed.maxPrimaryMailboxes,
+          maxConnectedAccounts: claimed.maxConnectedAccounts,
+          maxAttachmentSizeMb: claimed.maxAttachmentSizeMb,
+          features: claimed.features,
+          startsAt: claimed.startsAt ? claimed.startsAt.toISOString() : null,
+          expiresAt: claimed.expiresAt ? claimed.expiresAt.toISOString() : null,
+          renewedAt: claimed.renewedAt ? claimed.renewedAt.toISOString() : null,
+          revokedAt: claimed.revokedAt ? claimed.revokedAt.toISOString() : null,
+          revocationReason: claimed.revocationReason,
+          sourceVersion: claimed.sourceVersion,
+          signature: claimed.signature,
+        },
+        eventType: "licence.assigned",
+        forceReconcile: true,
+      });
+
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(activeTenant.id);
+      await recordAudit({
+        tenantId: activeTenant.id,
+        actorUserId: user.id,
+        actorType: "user",
+        action: "workspace.licence_activated",
+        resourceType: "tenant_licence",
+        resourceId: claimed.licenceKey,
+        outcome: "success",
+        ipAddress: req.ip || null,
+        metadata: { source: "synced_inventory", planType: entitlement.planType },
+      });
+      await notifyTenant({
+        tenantId: activeTenant.id,
+        category: "subscription",
+        title: "Licence Activated",
+        message: `Licence ${claimed.licenceKey} activated (${entitlement.planType} plan).`,
+      });
+
+      res.json({
+        ok: true,
+        source: "synced_inventory",
+        externalTenantId: activeTenant.externalTenantId,
+        canonicalTenantId: activeTenant.externalTenantId || activeTenant.id,
+        licence: outcome.licence ? toPublicTenantLicence(outcome.licence) : null,
+        entitlement,
+        usage,
+      });
+    } catch (err) {
+      if (err instanceof LicenceSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      next(err);
+    }
+  }
+);
+
+// Manual tenant + licence sync with strictly independent status reporting
+workspaceRouter.post(
+  "/licence/sync",
+  requireWorkspaceAdmin,
+  async (req, res, next) => {
+    try {
+      const { tenant } = req.auth!;
+      const canonicalTenantId = tenant.externalTenantId || tenant.id;
+      const pullConfigured = isMailcorePullConfigured();
+
+      let tenantSync: IndependentSyncResult["tenantSync"];
+      let licenceSync: IndependentSyncResult["licenceSync"];
+
+      if (pullConfigured) {
+        const snapshot = await fetchMailcoreTenantSnapshot(canonicalTenantId);
+        if (!snapshot.ok) {
+          tenantSync = {
+            ok: false,
+            status: "failed",
+            internalTenantId: tenant.id,
+            externalTenantId: tenant.externalTenantId,
+            canonicalTenantId,
+            syncedAt: null,
+            error: snapshot.error || "Could not fetch tenant status from Mailcore.",
+          };
+          licenceSync = {
+            ok: false,
+            status: "skipped",
+            licenceKey: null,
+            licenceId: null,
+            planType: "unknown",
+            version: 0,
+            authoritativeSource: "mailcore",
+            syncedAt: null,
+            error: "Licence sync skipped because tenant lookup in Mailcore failed.",
+          };
+        } else {
+          let currentTenant = tenant;
+          if (
+            snapshot.tenantStatus &&
+            ["active", "suspended", "grace_period", "deactivated"].includes(
+              snapshot.tenantStatus
+            )
+          ) {
+            const updated = await store.updateTenantStatus(
+              tenant.id,
+              snapshot.tenantStatus as "active" | "suspended" | "grace_period" | "deactivated"
+            );
+            if (updated) currentTenant = updated;
+          }
+          tenantSync = {
+            ok: true,
+            status: currentTenant.status,
+            internalTenantId: currentTenant.id,
+            externalTenantId: currentTenant.externalTenantId,
+            canonicalTenantId: currentTenant.externalTenantId || currentTenant.id,
+            syncedAt: new Date().toISOString(),
+            error: null,
+          };
+
+          if (snapshot.licence && snapshot.licence.licenceKey) {
+            try {
+              const applied = await applyAuthoritativeLicenceToTenant({
+                tenant: currentTenant,
+                input: {
+                  licenceKey: snapshot.licence.licenceKey,
+                  licenceId: snapshot.licence.licenceId ?? undefined,
+                  planCode: snapshot.licence.planCode,
+                  planType: snapshot.licence.planType,
+                  status: snapshot.licence.status,
+                  maxUsers: snapshot.licence.maxUsers,
+                  maxMailboxes: snapshot.licence.maxMailboxes,
+                  maxTotalMailboxes: snapshot.licence.maxTotalMailboxes,
+                  maxPrimaryMailboxes: snapshot.licence.maxPrimaryMailboxes,
+                  maxConnectedAccounts: snapshot.licence.maxConnectedAccounts,
+                  maxAttachmentSizeMb: snapshot.licence.maxAttachmentSizeMb,
+                  features: snapshot.licence.features,
+                  startsAt: snapshot.licence.startsAt,
+                  expiresAt: snapshot.licence.expiresAt,
+                  renewedAt: snapshot.licence.renewedAt,
+                  revokedAt: snapshot.licence.revokedAt,
+                  revocationReason: snapshot.licence.revocationReason,
+                  version: snapshot.licence.version,
+                  sourceVersion: snapshot.licence.sourceVersion,
+                  signature: snapshot.licence.signature,
+                },
+                eventType: "entitlement.updated",
+                forceReconcile: true,
+              });
+              licenceSync = {
+                ok: true,
+                status: applied.entitlement.licenseStatus,
+                licenceKey: applied.entitlement.licenceKey,
+                licenceId: applied.entitlement.licenceId,
+                planType: applied.entitlement.planType,
+                version: applied.entitlement.sourceVersion,
+                authoritativeSource: "mailcore",
+                syncedAt: new Date().toISOString(),
+                error: null,
+              };
+            } catch (err) {
+              licenceSync = {
+                ok: false,
+                status: "failed",
+                licenceKey: snapshot.licence.licenceKey,
+                licenceId: snapshot.licence.licenceId ?? null,
+                planType: "unknown",
+                version: 0,
+                authoritativeSource: "mailcore",
+                syncedAt: null,
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to apply authoritative licence from Mailcore.",
+              };
+            }
+          } else {
+            licenceSync = {
+              ok: false,
+              status: "not_assigned",
+              licenceKey: null,
+              licenceId: null,
+              planType: "free",
+              version: 0,
+              authoritativeSource: "mailcore",
+              syncedAt: null,
+              error: "No licence is currently assigned to this tenant in Mailcore.",
+            };
+          }
+        }
+      } else {
+        const currentEnt = await store.getOrCreateEntitlement(tenant.id);
+        const currentLic = await store.findLicenceByTenantId(tenant.id);
+        tenantSync = {
+          ok: true,
+          status: tenant.status,
+          internalTenantId: tenant.id,
+          externalTenantId: tenant.externalTenantId,
+          canonicalTenantId,
+          syncedAt: tenant.updatedAt.toISOString(),
+          error: tenant.externalTenantId
+            ? null
+            : "Workspace is not linked to a Mailcore externalTenantId yet.",
+        };
+        licenceSync = {
+          ok: Boolean(currentLic && currentEnt.lastSyncStatus === "synced"),
+          status: currentLic ? currentLic.status : currentEnt.lastSyncStatus,
+          licenceKey: currentLic?.licenceKey ?? currentEnt.licenceKey ?? null,
+          licenceId: currentLic?.licenceId ?? currentEnt.licenceId ?? null,
+          planType: currentEnt.planType,
+          version: currentEnt.sourceVersion,
+          authoritativeSource: currentEnt.authoritativeSource,
+          syncedAt: currentEnt.lastSyncedAt
+            ? currentEnt.lastSyncedAt.toISOString()
+            : null,
+          error:
+            currentLic?.lastSyncError ??
+            currentEnt.lastSyncError ??
+            (!currentLic
+              ? "No Mailcore licence synced to this workspace yet. Assign a licence in Mailcore or activate a licence key above."
+              : null),
+        };
+      }
+
+      const [{ entitlement, usage }, latestLicence] = await Promise.all([
+        getTenantEntitlementAndUsage(tenant.id),
+        store.findLicenceByTenantId(tenant.id),
+      ]);
+
+      res.json({
+        tenantSync,
+        licenceSync,
+        mailcorePullConfigured: pullConfigured,
+        licence: latestLicence ? toPublicTenantLicence(latestLicence) : null,
+        entitlement,
+        usage,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // Accessible to all user-scoped roles (owner, admin, member) for in-app notifications bell
 workspaceRouter.get("/notifications", async (req, res, next) => {

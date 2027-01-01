@@ -1,12 +1,17 @@
 import { store } from "../db/store.ts";
 import { config } from "../config.ts";
 import type {
+  EffectiveLicenseStatus,
   EntitlementFeature,
   PlanCatalogEntry,
   PublicEntitlement,
+  PublicTenantLicence,
   PublicUsage,
 } from "../../shared/types.ts";
-import type { SubscriptionEntitlementRecord } from "../db/types.ts";
+import type {
+  SubscriptionEntitlementRecord,
+  TenantLicenceRecord,
+} from "../db/types.ts";
 
 export class EntitlementError extends Error {
   statusCode: number;
@@ -158,7 +163,8 @@ export function hasFeature(
 ): boolean {
   if (
     entitlement.effectiveStatus === "suspended" ||
-    entitlement.effectiveStatus === "expired"
+    entitlement.effectiveStatus === "expired" ||
+    entitlement.effectiveStatus === "revoked"
   ) {
     return false;
   }
@@ -168,12 +174,18 @@ export function hasFeature(
 export function computeEffectiveLicenseStatus(
   entitlement: SubscriptionEntitlementRecord,
   tenantStatus: string
-): "active" | "grace_period" | "expired" | "suspended" {
+): EffectiveLicenseStatus {
+  if (entitlement.licenseStatus === "revoked") {
+    return "revoked";
+  }
   if (tenantStatus === "suspended" || tenantStatus === "deactivated") {
     return "suspended";
   }
   if (entitlement.licenseStatus === "suspended") {
     return "suspended";
+  }
+  if (entitlement.licenseStatus === "expired") {
+    return "expired";
   }
   const now = Date.now();
   if (entitlement.expiresAt && entitlement.expiresAt.getTime() < now) {
@@ -184,6 +196,9 @@ export function computeEffectiveLicenseStatus(
       return "grace_period";
     }
     return "expired";
+  }
+  if (entitlement.licenseStatus === "grace_period") {
+    return "grace_period";
   }
   if (tenantStatus === "grace_period") {
     return "grace_period";
@@ -209,6 +224,47 @@ export function toPublicEntitlement(
     gracePeriodEndsAt: record.gracePeriodEndsAt
       ? record.gracePeriodEndsAt.toISOString()
       : null,
+    externalTenantId: record.externalTenantId ?? null,
+    licenceId: record.licenceId ?? null,
+    licenceKey: record.licenceKey ?? null,
+    startsAt: record.startsAt ? record.startsAt.toISOString() : null,
+    renewedAt: record.renewedAt ? record.renewedAt.toISOString() : null,
+    revokedAt: record.revokedAt ? record.revokedAt.toISOString() : null,
+    revocationReason: record.revocationReason ?? null,
+    lastSyncStatus: record.lastSyncStatus ?? "never",
+    lastSyncError: record.lastSyncError ?? null,
+    lastSyncedAt: record.lastSyncedAt ? record.lastSyncedAt.toISOString() : null,
+    lastEventType: record.lastEventType ?? null,
+    authoritativeSource: record.authoritativeSource ?? "local_default",
+  };
+}
+
+export function toPublicTenantLicence(
+  record: TenantLicenceRecord
+): PublicTenantLicence {
+  return {
+    licenceKey: record.licenceKey,
+    licenceId: record.licenceId,
+    tenantId: record.tenantId,
+    externalTenantId: record.externalTenantId,
+    status: record.status,
+    planType: record.planType,
+    maxUsers: record.maxUsers,
+    maxMailboxes: record.maxMailboxes,
+    maxPrimaryMailboxes: record.maxPrimaryMailboxes,
+    maxConnectedAccounts: record.maxConnectedAccounts,
+    maxAttachmentSizeMb: record.maxAttachmentSizeMb,
+    features: record.features,
+    startsAt: record.startsAt ? record.startsAt.toISOString() : null,
+    expiresAt: record.expiresAt ? record.expiresAt.toISOString() : null,
+    renewedAt: record.renewedAt ? record.renewedAt.toISOString() : null,
+    revokedAt: record.revokedAt ? record.revokedAt.toISOString() : null,
+    revocationReason: record.revocationReason,
+    sourceVersion: record.sourceVersion,
+    lastEventType: record.lastEventType,
+    lastSyncStatus: record.lastSyncStatus,
+    lastSyncError: record.lastSyncError,
+    lastSyncedAt: record.lastSyncedAt.toISOString(),
   };
 }
 
@@ -256,6 +312,15 @@ export async function assertFeatureEntitled(
 ): Promise<PublicEntitlement> {
   const { entitlement } = await getTenantEntitlementAndUsage(tenantId);
 
+  if (entitlement.effectiveStatus === "revoked") {
+    throw new EntitlementError(
+      entitlement.revocationReason ||
+        "Your workspace licence has been revoked. Please activate a valid licence key or contact your administrator.",
+      "LICENSE_REVOKED",
+      403
+    );
+  }
+
   if (entitlement.effectiveStatus === "suspended") {
     throw new EntitlementError(
       "This workspace is currently suspended.",
@@ -295,6 +360,15 @@ export async function assertCanConnectMailbox(tenantId: string): Promise<{
 }> {
   const { entitlement, usage } = await getTenantEntitlementAndUsage(tenantId);
 
+  if (entitlement.effectiveStatus === "revoked") {
+    throw new EntitlementError(
+      entitlement.revocationReason ||
+        "Your workspace licence has been revoked and cannot connect new email accounts.",
+      "LICENSE_REVOKED",
+      403
+    );
+  }
+
   if (entitlement.effectiveStatus === "suspended") {
     throw new EntitlementError(
       "This workspace is currently suspended and cannot connect new email accounts.",
@@ -333,6 +407,15 @@ export async function assertCanInviteUser(tenantId: string): Promise<{
   usage: PublicUsage;
 }> {
   const { entitlement, usage } = await getTenantEntitlementAndUsage(tenantId);
+
+  if (entitlement.effectiveStatus === "revoked") {
+    throw new EntitlementError(
+      entitlement.revocationReason ||
+        "Your workspace licence has been revoked and cannot invite team members.",
+      "LICENSE_REVOKED",
+      403
+    );
+  }
 
   if (entitlement.effectiveStatus === "suspended") {
     throw new EntitlementError(

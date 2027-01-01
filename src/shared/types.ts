@@ -86,6 +86,13 @@ export interface PublicTenant {
   createdAt: string;
 }
 
+export type EffectiveLicenseStatus =
+  | "active"
+  | "grace_period"
+  | "expired"
+  | "suspended"
+  | "revoked";
+
 export interface PublicEntitlement {
   planType: string;
   maxUsers: number;
@@ -93,11 +100,72 @@ export interface PublicEntitlement {
   maxAttachmentSizeMb: number;
   features: string[];
   licenseStatus: string;
-  effectiveStatus: "active" | "grace_period" | "expired" | "suspended";
+  effectiveStatus: EffectiveLicenseStatus;
   sourceVersion: number;
   verifiedAt: string;
   expiresAt: string | null;
   gracePeriodEndsAt: string | null;
+  externalTenantId?: string | null;
+  licenceId?: string | null;
+  licenceKey?: string | null;
+  startsAt?: string | null;
+  renewedAt?: string | null;
+  revokedAt?: string | null;
+  revocationReason?: string | null;
+  lastSyncStatus?: string;
+  lastSyncError?: string | null;
+  lastSyncedAt?: string | null;
+  lastEventType?: string | null;
+  authoritativeSource?: string;
+}
+
+export interface PublicTenantLicence {
+  licenceKey: string;
+  licenceId: string | null;
+  tenantId: string | null;
+  externalTenantId: string | null;
+  status: string;
+  planType: string;
+  maxUsers: number;
+  maxMailboxes: number;
+  maxPrimaryMailboxes: number | null;
+  maxConnectedAccounts: number | null;
+  maxAttachmentSizeMb: number;
+  features: string[];
+  startsAt: string | null;
+  expiresAt: string | null;
+  renewedAt: string | null;
+  revokedAt: string | null;
+  revocationReason: string | null;
+  sourceVersion: number;
+  lastEventType: string | null;
+  lastSyncStatus: string;
+  lastSyncError: string | null;
+  lastSyncedAt: string;
+}
+
+export interface IndependentSyncResult {
+  tenantSync: {
+    ok: boolean;
+    status: string;
+    internalTenantId: string;
+    externalTenantId: string | null;
+    canonicalTenantId: string;
+    syncedAt: string | null;
+    error: string | null;
+  };
+  licenceSync: {
+    ok: boolean;
+    status: string;
+    licenceKey: string | null;
+    licenceId: string | null;
+    planType: string;
+    version: number;
+    authoritativeSource: string;
+    syncedAt: string | null;
+    error: string | null;
+  };
+  mailcorePullConfigured?: boolean;
 }
 
 export interface PublicUsage {

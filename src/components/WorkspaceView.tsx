@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import {
   Check,
   Copy,
+  KeyRound,
+  RefreshCw,
   Shield,
   Trash2,
   UserPlus,
@@ -10,10 +12,13 @@ import {
 } from "lucide-react";
 import { apiRequest, ApiError } from "../lib/api";
 import type {
+  IndependentSyncResult,
   PlanCatalogEntry,
   PublicEmailAccount,
   PublicEntitlement,
   PublicMailboxAssignment,
+  PublicTenant,
+  PublicTenantLicence,
   PublicUsage,
   PublicWorkspaceInvitation,
   PublicWorkspaceMember,
@@ -22,20 +27,28 @@ import type {
 import { UpgradeBanner } from "./UpgradeBanner";
 
 interface WorkspaceViewProps {
+  tenant?: PublicTenant | null;
   currentUserId: string;
   currentRole: TenantRole;
   mailboxes: PublicEmailAccount[];
   entitlement: PublicEntitlement | null;
   usage: PublicUsage | null;
+  onEntitlementUpdated?: (payload: {
+    entitlement: PublicEntitlement;
+    usage: PublicUsage;
+    externalTenantId?: string | null;
+  }) => void;
   onNotify: (msg: string) => void;
 }
 
 export function WorkspaceView({
+  tenant,
   currentUserId,
   currentRole,
   mailboxes,
   entitlement,
   usage,
+  onEntitlementUpdated,
   onNotify,
 }: WorkspaceViewProps) {
   const isAdmin = currentRole === "owner" || currentRole === "admin";
@@ -45,6 +58,19 @@ export function WorkspaceView({
   const [members, setMembers] = useState<PublicWorkspaceMember[]>([]);
   const [invitations, setInvitations] = useState<PublicWorkspaceInvitation[]>([]);
   const [assignments, setAssignments] = useState<PublicMailboxAssignment[]>([]);
+  const [licenceInfo, setLicenceInfo] = useState<{
+    internalTenantId: string;
+    externalTenantId: string | null;
+    canonicalTenantId: string;
+    tenantStatus: string;
+    licence: PublicTenantLicence | null;
+    mailcorePullConfigured: boolean;
+  } | null>(null);
+  const [licenceKeyInput, setLicenceKeyInput] = useState("");
+  const [licenceBusy, setLicenceBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncResult, setSyncResult] = useState<IndependentSyncResult | null>(null);
+  const [licenceError, setLicenceError] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"admin" | "member">("member");
   const [inviteMailboxes, setInviteMailboxes] = useState<string[]>([]);
@@ -75,7 +101,7 @@ export function WorkspaceView({
       setPlans(plansRes.plans);
 
       if (isAdmin) {
-        const [mRes, iRes, aRes] = await Promise.all([
+        const [mRes, iRes, aRes, lRes] = await Promise.all([
           apiRequest<{ members: PublicWorkspaceMember[] }>(
             "/api/workspace/members"
           ),
@@ -85,10 +111,28 @@ export function WorkspaceView({
           apiRequest<{ assignments: PublicMailboxAssignment[] }>(
             "/api/workspace/assignments"
           ),
+          apiRequest<{
+            internalTenantId: string;
+            externalTenantId: string | null;
+            canonicalTenantId: string;
+            tenantStatus: string;
+            licence: PublicTenantLicence | null;
+            entitlement: PublicEntitlement;
+            usage: PublicUsage;
+            mailcorePullConfigured: boolean;
+          }>("/api/workspace/licence"),
         ]);
         setMembers(mRes.members);
         setInvitations(iRes.invitations);
         setAssignments(aRes.assignments);
+        setLicenceInfo({
+          internalTenantId: lRes.internalTenantId,
+          externalTenantId: lRes.externalTenantId,
+          canonicalTenantId: lRes.canonicalTenantId,
+          tenantStatus: lRes.tenantStatus,
+          licence: lRes.licence,
+          mailcorePullConfigured: lRes.mailcorePullConfigured,
+        });
       }
     } catch (err) {
       setError(
@@ -101,6 +145,97 @@ export function WorkspaceView({
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
+
+  const handleActivateLicence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLicenceBusy(true);
+    setLicenceError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        externalTenantId: string | null;
+        canonicalTenantId: string;
+        licence: PublicTenantLicence | null;
+        entitlement: PublicEntitlement;
+        usage: PublicUsage;
+      }>("/api/workspace/licence/activate", {
+        method: "POST",
+        body: JSON.stringify({ licenceKey: licenceKeyInput.trim().toUpperCase() }),
+      });
+      setLicenceKeyInput("");
+      setLicenceInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              externalTenantId: res.externalTenantId,
+              canonicalTenantId: res.canonicalTenantId,
+              licence: res.licence,
+            }
+          : prev
+      );
+      onEntitlementUpdated?.({
+        entitlement: res.entitlement,
+        usage: res.usage,
+        externalTenantId: res.externalTenantId,
+      });
+      onNotify(`Licence activated (${res.entitlement.planType} plan).`);
+      await load();
+    } catch (err) {
+      setLicenceError(
+        err instanceof ApiError
+          ? err.message
+          : "Could not validate or activate this licence key."
+      );
+    } finally {
+      setLicenceBusy(false);
+    }
+  };
+
+  const handleManualSync = async () => {
+    setSyncBusy(true);
+    setLicenceError(null);
+    try {
+      const res = await apiRequest<
+        IndependentSyncResult & {
+          licence: PublicTenantLicence | null;
+          entitlement: PublicEntitlement;
+          usage: PublicUsage;
+        }
+      >("/api/workspace/licence/sync", { method: "POST" });
+      setSyncResult({
+        tenantSync: res.tenantSync,
+        licenceSync: res.licenceSync,
+        mailcorePullConfigured: res.mailcorePullConfigured,
+      });
+      setLicenceInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              externalTenantId: res.tenantSync.externalTenantId,
+              canonicalTenantId: res.tenantSync.canonicalTenantId,
+              tenantStatus: res.tenantSync.status,
+              licence: res.licence,
+            }
+          : prev
+      );
+      onEntitlementUpdated?.({
+        entitlement: res.entitlement,
+        usage: res.usage,
+        externalTenantId: res.tenantSync.externalTenantId,
+      });
+      onNotify(
+        res.tenantSync.ok && res.licenceSync.ok
+          ? "Tenant and licence synchronized."
+          : "Sync completed with warnings — review status below."
+      );
+    } catch (err) {
+      setLicenceError(
+        err instanceof ApiError ? err.message : "Could not sync tenant and licence."
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,6 +385,170 @@ export function WorkspaceView({
             </div>
           </div>
         </div>
+
+        {/* Licence Key Activation & Independent Sync Status (Owner/Admin) */}
+        {isAdmin && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Workspace Licence & Sync
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleManualSync}
+                disabled={syncBusy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncBusy ? "animate-spin" : ""}`} />
+                {syncBusy ? "Syncing..." : "Sync Tenant & Licence"}
+              </button>
+            </div>
+
+            {licenceError && (
+              <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                {licenceError}
+              </div>
+            )}
+
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+              <div className="rounded-lg border border-slate-100 dark:border-slate-800 p-3 space-y-1">
+                <p className="text-slate-400">Canonical Tenant ID</p>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono text-slate-900 dark:text-slate-100 truncate">
+                    {licenceInfo?.canonicalTenantId || tenant?.externalTenantId || tenant?.id || "—"}
+                  </span>
+                  {(licenceInfo?.canonicalTenantId || tenant?.id) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(
+                          licenceInfo?.canonicalTenantId || tenant?.externalTenantId || tenant?.id || ""
+                        );
+                        onNotify("Tenant ID copied.");
+                      }}
+                      className="text-slate-400 hover:text-blue-600 shrink-0"
+                      aria-label="Copy Tenant ID"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {licenceInfo?.externalTenantId || tenant?.externalTenantId
+                    ? "Linked to Mailcore"
+                    : "Not yet linked to a Mailcore Tenant ID"}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-100 dark:border-slate-800 p-3 space-y-1">
+                <p className="text-slate-400">Assigned Licence Key</p>
+                <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {licenceInfo?.licence?.licenceKey || entitlement?.licenceKey || "None assigned"}
+                </p>
+                <p className="text-[11px] text-slate-500 capitalize">
+                  Status:{" "}
+                  <span
+                    className={
+                      entitlement?.effectiveStatus === "revoked" ||
+                      entitlement?.effectiveStatus === "expired"
+                        ? "font-semibold text-red-600 dark:text-red-400"
+                        : entitlement?.effectiveStatus === "suspended"
+                          ? "font-semibold text-amber-600 dark:text-amber-400"
+                          : "font-semibold text-emerald-600 dark:text-emerald-400"
+                    }
+                  >
+                    {(entitlement?.effectiveStatus || "active").replace("_", " ")}
+                  </span>
+                  {entitlement?.sourceVersion ? ` · v${entitlement.sourceVersion}` : ""}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-100 dark:border-slate-800 p-3 space-y-1">
+                <p className="text-slate-400">Last Synced</p>
+                <p className="font-mono text-slate-900 dark:text-slate-100">
+                  {entitlement?.lastSyncedAt
+                    ? new Date(entitlement.lastSyncedAt).toLocaleString()
+                    : "Never synced"}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {entitlement?.expiresAt
+                    ? `Expires ${new Date(entitlement.expiresAt).toLocaleDateString()}`
+                    : "No expiry set"}
+                </p>
+              </div>
+            </div>
+
+            {entitlement?.revocationReason && (
+              <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                Revocation reason: {entitlement.revocationReason}
+              </div>
+            )}
+
+            {syncResult && (
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <div
+                  className={`rounded-lg border px-3 py-2.5 ${
+                    syncResult.tenantSync.ok
+                      ? "border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30"
+                      : "border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30"
+                  }`}
+                >
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    Tenant Sync: {syncResult.tenantSync.ok ? "OK" : "Failed"} ({syncResult.tenantSync.status})
+                  </p>
+                  {syncResult.tenantSync.error && (
+                    <p className="text-slate-600 dark:text-slate-300 mt-0.5">
+                      {syncResult.tenantSync.error}
+                    </p>
+                  )}
+                </div>
+                <div
+                  className={`rounded-lg border px-3 py-2.5 ${
+                    syncResult.licenceSync.ok
+                      ? "border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30"
+                      : "border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30"
+                  }`}
+                >
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    Licence Sync: {syncResult.licenceSync.ok ? "OK" : "Needs attention"} ({syncResult.licenceSync.status})
+                  </p>
+                  {syncResult.licenceSync.error && (
+                    <p className="text-slate-600 dark:text-slate-300 mt-0.5">
+                      {syncResult.licenceSync.error}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={handleActivateLicence}
+              className="flex flex-col sm:flex-row gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800"
+            >
+              <input
+                type="text"
+                required
+                placeholder="MC-XXXX-XXXX-XXXX-XXXX"
+                value={licenceKeyInput}
+                onChange={(e) => setLicenceKeyInput(e.target.value)}
+                className="flex-1 px-3 py-2 text-sm font-mono uppercase rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={licenceBusy || !licenceKeyInput.trim()}
+                className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium shrink-0"
+              >
+                {licenceBusy ? "Validating..." : "Activate Licence Key"}
+              </button>
+            </form>
+            <p className="text-[11px] text-slate-500">
+              Each licence key activates exactly one workspace. Assigning a licence to this tenant in Mailcore also updates it automatically.
+            </p>
+          </div>
+        )}
 
         {/* Team Management (Admin/Owner) */}
         {isAdmin ? (

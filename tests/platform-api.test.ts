@@ -7,6 +7,8 @@ import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../src/server/app.ts";
 import { resetStoreForTests, store } from "../src/server/db/store.ts";
 import { clearPlatformKeyCache } from "../src/server/security/platformAuth.ts";
+import { hashToken } from "../src/server/security/crypto.ts";
+import { assertFeatureEntitled, getTenantEntitlementAndUsage } from "../src/server/services/entitlement.ts";
 import { signPayloadHmac } from "../src/server/services/platformSigning.ts";
 import vercelHandler, { restoreRewrittenUrl } from "../api/index.ts";
 import type { IncomingMessage } from "node:http";
@@ -1124,6 +1126,458 @@ test("Subscription sync accepts Supabase offset timestamps, status/version/limit
     assert.equal(json4.subscription.maxMailboxes, 10000);
     assert.equal(json4.subscription.status, "active");
     assert.equal(json4.subscription.version, 5);
+  } finally {
+    delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
+    delete process.env.PLATFORM_ADMIN_ISSUER;
+    delete process.env.PLATFORM_ADMIN_AUDIENCE;
+    delete process.env.PLATFORM_API_KEY_ID;
+    delete process.env.ENTITLEMENT_SIGNING_SECRET;
+    server.close();
+  }
+});
+
+test("Licence event sync, MC-3D60-3387-04B8-F3B3 revocation, mismatch rejection, reconciliation, customer activation (1:1), and independent sync", async () => {
+  resetStoreForTests();
+  clearPlatformKeyCache();
+
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+  process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM = await exportSPKI(publicKey);
+  process.env.PLATFORM_ADMIN_ISSUER = "mailcore-super-admin";
+  process.env.PLATFORM_ADMIN_AUDIENCE = "mailharbor-platform-api";
+  process.env.PLATFORM_API_KEY_ID = "pk_licence_test";
+  process.env.ENTITLEMENT_SIGNING_SECRET = "licence-test-hmac-secret-32-bytes";
+
+  const app = createApiApp();
+  const server: Server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function signReq(method: string, path: string, rawBody: string, scope: string) {
+    const bodyHash = crypto.createHash("sha256").update(rawBody, "utf8").digest("hex");
+    return new SignJWT({ method, path, bodyHash, scope })
+      .setProtectedHeader({ alg: "EdDSA", kid: "pk_licence_test" })
+      .setIssuer("mailcore-super-admin")
+      .setAudience("mailharbor-platform-api")
+      .setIssuedAt()
+      .setExpirationTime("2m")
+      .setJti(crypto.randomUUID())
+      .sign(privateKey);
+  }
+
+  async function platformCall(
+    method: string,
+    path: string,
+    scope: string,
+    payload?: Record<string, unknown>
+  ) {
+    const rawBody = payload !== undefined ? JSON.stringify(payload) : "";
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${await signReq(method, path, rawBody, scope)}`,
+      "X-Platform-Key-Id": "pk_licence_test",
+    };
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["X-Idempotency-Key"] = crypto.randomUUID();
+    }
+    return fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      body: payload !== undefined ? rawBody : undefined,
+    });
+  }
+
+  async function createCustomerSession(tenantId: string, email: string) {
+    const user = await store.createUser({
+      email,
+      fullName: `Owner ${email}`,
+      passwordHash: "hashed-pw",
+      status: "active",
+      emailVerifiedAt: new Date(),
+    });
+    await store.createMembership({
+      tenantId,
+      userId: user.id,
+      role: "owner",
+      isPrimary: true,
+    });
+    const rawToken = crypto.randomBytes(24).toString("hex");
+    await store.createSession({
+      userId: user.id,
+      tenantId,
+      tokenHash: hashToken(rawToken),
+      sessionScope: "user",
+      scopedEmailAccountId: null,
+      ipAddress: "127.0.0.1",
+      userAgent: "test-agent",
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    return { user, token: rawToken };
+  }
+
+  try {
+    // Scenario 1: Provision tenant tnt_3b474cfc-8d9 and verify canonical vs internal IDs
+    const provRes = await platformCall("POST", "/api/v1/platform/tenants", "platform:tenants:write", {
+      tenantId: "tnt_3b474cfc-8d9",
+      organizationName: "Harbor Logistics",
+      primaryDomain: "harborlogistics.example",
+      contactEmail: "admin@harborlogistics.example",
+    });
+    assert.equal(provRes.status, 201);
+    const provJson = (await provRes.json()) as {
+      tenant: { tenantId: string; id: string; externalTenantId: string };
+    };
+    assert.equal(provJson.tenant.tenantId, "tnt_3b474cfc-8d9");
+    assert.equal(provJson.tenant.externalTenantId, "tnt_3b474cfc-8d9");
+    const internalId = provJson.tenant.id;
+    assert.notEqual(internalId, "tnt_3b474cfc-8d9");
+
+    // Seed a mailbox so we verify mailboxes stay preserved on revocation
+    const tenantASession = await createCustomerSession(internalId, "owner-a@harborlogistics.example");
+    await store.createEmailAccountWithCredentials(
+      {
+        tenantId: internalId,
+        ownerUserId: tenantASession.user.id,
+        emailAddress: "ops@harborlogistics.example",
+        displayName: "Ops",
+        isPrimary: true,
+        providerLabel: "Custom",
+        imapHost: "imap.harborlogistics.example",
+        imapPort: 993,
+        imapEncryption: "ssl_tls",
+        imapUsername: "ops@harborlogistics.example",
+        smtpHost: "smtp.harborlogistics.example",
+        smtpPort: 465,
+        smtpEncryption: "ssl_tls",
+        smtpUsername: "ops@harborlogistics.example",
+        status: "connected",
+        webmailLoginEnabled: false,
+        webmailPasswordHash: null,
+        avatarDataUrl: null,
+        avatarMimeType: null,
+        includeAvatarSignature: false,
+        lastError: null,
+        lastSyncedAt: null,
+      },
+      {
+        imapCiphertext: "c1",
+        imapIv: "iv1",
+        imapAuthTag: "tag1",
+        smtpCiphertext: "c2",
+        smtpIv: "iv2",
+        smtpAuthTag: "tag2",
+        keyVersion: 1,
+      }
+    );
+
+    // Also create a second tenant B for cross-tenant mismatch & 1:1 activation tests
+    const provBRes = await platformCall("POST", "/api/v1/platform/tenants", "platform:tenants:write", {
+      tenantId: "tnt_other_002",
+      organizationName: "Other Workspace",
+      primaryDomain: "other.example",
+      contactEmail: "admin@other.example",
+    });
+    assert.equal(provBRes.status, 201);
+    const provBJson = (await provBRes.json()) as { tenant: { id: string } };
+    const tenantBSession = await createCustomerSession(provBJson.tenant.id, "owner-b@other.example");
+
+    // Scenario 2: Unassigned licence.created event saved for customer key activation
+    const unassignedKey = "MC-1111-2222-3333-4444";
+    const createUnassignedRes = await platformCall(
+      "POST",
+      "/api/v1/platform/events",
+      "platform:subscriptions:write",
+      {
+        eventId: "evt_unassigned_001",
+        eventType: "licence.created",
+        licenceKey: unassignedKey,
+        licenceId: "lic_unassigned_001",
+        planCode: "growth",
+        status: "active",
+        maxUsers: 8,
+        maxMailboxes: 25,
+        version: 1,
+      }
+    );
+    assert.equal(createUnassignedRes.status, 201);
+    const unassignedJson = (await createUnassignedRes.json()) as {
+      tenantId: string | null;
+      licence: { licenceKey: string; status: string };
+    };
+    assert.equal(unassignedJson.tenantId, null);
+    assert.equal(unassignedJson.licence.licenceKey, unassignedKey);
+    assert.equal(unassignedJson.licence.status, "active");
+
+    // Customer B activates the unassigned licence key (1 licence -> 1 tenant)
+    const activateBRes = await fetch(`${baseUrl}/api/workspace/licence/activate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tenantBSession.token}`,
+      },
+      body: JSON.stringify({ licenceKey: unassignedKey.toLowerCase() }),
+    });
+    assert.equal(activateBRes.status, 200);
+    const activateBJson = (await activateBRes.json()) as {
+      ok: boolean;
+      licence: { licenceKey: string; planType: string };
+      entitlement: { planType: string; maxMailboxes: number };
+    };
+    assert.equal(activateBJson.ok, true);
+    assert.equal(activateBJson.licence.licenceKey, unassignedKey);
+    assert.equal(activateBJson.entitlement.planType, "growth");
+    assert.equal(activateBJson.entitlement.maxMailboxes, 25);
+
+    // Tenant A tries to activate the SAME key -> rejected with 409 LICENCE_ALREADY_ASSIGNED
+    const doubleActivateRes = await fetch(`${baseUrl}/api/workspace/licence/activate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tenantASession.token}`,
+      },
+      body: JSON.stringify({ licenceKey: unassignedKey }),
+    });
+    assert.equal(doubleActivateRes.status, 409);
+    assert.equal(
+      ((await doubleActivateRes.json()) as { code: string }).code,
+      "LICENCE_ALREADY_ASSIGNED"
+    );
+
+    // Scenario 3: Assign & modify MC-3D60-3387-04B8-F3B3 on tnt_3b474cfc-8d9 via event + single-licence PUT
+    const targetKey = "MC-3D60-3387-04B8-F3B3";
+    const assignRes = await platformCall(
+      "POST",
+      "/api/v1/platform/events",
+      "platform:subscriptions:write",
+      {
+        eventId: "evt_assign_001",
+        eventType: "licence.assigned",
+        tenantId: "tnt_3b474cfc-8d9",
+        licenceKey: targetKey,
+        licenceId: "lic_3d60",
+        planCode: "professional",
+        status: "active",
+        maxUsers: 10,
+        maxMailboxes: 40,
+        version: 2,
+      }
+    );
+    assert.equal(assignRes.status, 200);
+    const assignJson = (await assignRes.json()) as {
+      tenantId: string;
+      internalTenantId: string;
+      licence: { licenceKey: string; status: string; planType: string };
+      entitlement: { planCode: string; effectiveStatus: string; version: number };
+    };
+    assert.equal(assignJson.tenantId, "tnt_3b474cfc-8d9");
+    assert.equal(assignJson.internalTenantId, internalId);
+    assert.equal(assignJson.licence.licenceKey, targetKey);
+    assert.equal(assignJson.entitlement.planCode, "professional");
+    assert.equal(assignJson.entitlement.effectiveStatus, "active");
+
+    // Duplicate eventId returns 200 idempotent replay without mutating state
+    const dupEventRes = await platformCall(
+      "POST",
+      "/api/v1/platform/events",
+      "platform:subscriptions:write",
+      {
+        eventId: "evt_assign_001",
+        eventType: "licence.assigned",
+        tenantId: "tnt_3b474cfc-8d9",
+        licenceKey: targetKey,
+        planCode: "free",
+        version: 99,
+      }
+    );
+    assert.equal(dupEventRes.status, 200);
+    assert.equal(dupEventRes.headers.get("x-idempotent-replay"), "true");
+    const dupEventJson = (await dupEventRes.json()) as {
+      idempotent: boolean;
+      entitlement: { planCode: string; version: number };
+    };
+    assert.equal(dupEventJson.idempotent, true);
+    assert.equal(dupEventJson.entitlement.planCode, "professional");
+    assert.equal(dupEventJson.entitlement.version, 2);
+
+    // Single-licence GET & PUT
+    const putLicRes = await platformCall(
+      "PUT",
+      "/api/v1/platform/tenants/tnt_3b474cfc-8d9/licence",
+      "platform:subscriptions:write",
+      {
+        licenceKey: targetKey,
+        licenceId: "lic_3d60",
+        planCode: "enterprise",
+        status: "active",
+        maxUsers: 50,
+        maxMailboxes: 100,
+        version: 3,
+      }
+    );
+    assert.equal(putLicRes.status, 200);
+    const getLicRes = await platformCall(
+      "GET",
+      "/api/v1/platform/tenants/tnt_3b474cfc-8d9/licence",
+      "platform:tenants:read"
+    );
+    assert.equal(getLicRes.status, 200);
+    const getLicJson = (await getLicRes.json()) as {
+      tenantId: string;
+      licence: { licenceKey: string; planType: string; maxMailboxes: number };
+    };
+    assert.equal(getLicJson.tenantId, "tnt_3b474cfc-8d9");
+    assert.equal(getLicJson.licence.licenceKey, targetKey);
+    assert.equal(getLicJson.licence.planType, "enterprise");
+    assert.equal(getLicJson.licence.maxMailboxes, 100);
+
+    // Scenario 4: Revoke MC-3D60-3387-04B8-F3B3 via licence.status_updated
+    const revokeRes = await platformCall(
+      "POST",
+      "/api/v1/platform/licences/events",
+      "platform:subscriptions:write",
+      {
+        eventId: "evt_revoke_3d60",
+        eventType: "licence.status_updated",
+        tenantId: "tnt_3b474cfc-8d9",
+        licenceKey: targetKey,
+        licenceId: "lic_3d60",
+        status: "revoked",
+        revocationReason: "Licence revoked by platform administrator",
+        version: 4,
+      }
+    );
+    assert.equal(revokeRes.status, 200);
+    const revokeJson = (await revokeRes.json()) as {
+      licence: { status: string; revocationReason: string };
+      entitlement: { licenseStatus: string; effectiveStatus: string; version: number };
+    };
+    assert.equal(revokeJson.licence.status, "revoked");
+    assert.equal(revokeJson.licence.revocationReason, "Licence revoked by platform administrator");
+    assert.equal(revokeJson.entitlement.licenseStatus, "revoked");
+    assert.equal(revokeJson.entitlement.effectiveStatus, "revoked");
+
+    // Verify entitlement enforcement blocks features with LICENSE_REVOKED & mailboxes remain preserved
+    const { entitlement: entAfterRevoke } = await getTenantEntitlementAndUsage(internalId);
+    assert.equal(entAfterRevoke.effectiveStatus, "revoked");
+    await assert.rejects(
+      () => assertFeatureEntitled(internalId, "custom_signatures"),
+      (err: unknown) =>
+        typeof err === "object" &&
+        err !== null &&
+        "code" in err &&
+        (err as { code: string }).code === "LICENSE_REVOKED"
+    );
+    const mailboxesAfterRevoke = await store.listEmailAccounts(internalId);
+    assert.equal(mailboxesAfterRevoke.length, 1);
+
+    // Validate revoked key returns valid: false, status: "revoked"
+    const valRevokedRes = await platformCall(
+      "POST",
+      "/api/v1/platform/licences/validate",
+      "platform:tenants:read",
+      {
+        licenceKey: targetKey,
+        tenantId: "tnt_3b474cfc-8d9",
+      }
+    );
+    assert.equal(valRevokedRes.status, 200);
+    const valRevokedJson = (await valRevokedRes.json()) as { valid: boolean; status: string };
+    assert.equal(valRevokedJson.valid, false);
+    assert.equal(valRevokedJson.status, "revoked");
+
+    // Scenario 8: Tenant mismatch rejected (409 on event + tenant_mismatch on validate) without mutating bound tenant
+    const mismatchEventRes = await platformCall(
+      "POST",
+      "/api/v1/platform/events",
+      "platform:subscriptions:write",
+      {
+        eventId: "evt_mismatch_001",
+        eventType: "licence.assigned",
+        tenantId: "tnt_other_002",
+        licenceKey: targetKey,
+        status: "active",
+        version: 5,
+      }
+    );
+    assert.equal(mismatchEventRes.status, 409);
+    assert.equal(
+      ((await mismatchEventRes.json()) as { code: string }).code,
+      "LICENCE_TENANT_MISMATCH"
+    );
+
+    const valMismatchRes = await platformCall(
+      "POST",
+      "/api/v1/platform/licences/validate",
+      "platform:tenants:read",
+      {
+        licenceKey: targetKey,
+        tenantId: "tnt_unknown_999",
+      }
+    );
+    assert.equal(valMismatchRes.status, 200);
+    const valMismatchJson = (await valMismatchRes.json()) as { valid: boolean; status: string };
+    assert.equal(valMismatchJson.valid, false);
+    assert.equal(valMismatchJson.status, "tenant_mismatch");
+
+    // Scenario 9: Reconciliation restores drifted local state with forceReconcile: true & independent results
+    const reconcileRes = await platformCall(
+      "POST",
+      "/api/v1/platform/tenants/tnt_3b474cfc-8d9/reconcile",
+      "platform:subscriptions:write",
+      {
+        forceReconcile: true,
+        tenant: { status: "active" },
+        licence: {
+          licenceKey: targetKey,
+          licenceId: "lic_3d60",
+          planCode: "starter",
+          status: "active",
+          maxUsers: 3,
+          maxMailboxes: 10,
+          version: 2, // intentionally lower than local version 4 to prove forceReconcile works
+        },
+      }
+    );
+    assert.equal(reconcileRes.status, 200);
+    const reconcileJson = (await reconcileRes.json()) as {
+      ok: boolean;
+      tenantSync: { ok: boolean; status: string };
+      licenceSync: { ok: boolean; status: string; planType: string; version: number };
+      entitlement: { planCode: string; effectiveStatus: string; version: number };
+    };
+    assert.equal(reconcileJson.ok, true);
+    assert.equal(reconcileJson.tenantSync.ok, true);
+    assert.equal(reconcileJson.licenceSync.ok, true);
+    assert.equal(reconcileJson.licenceSync.planType, "starter");
+    assert.equal(reconcileJson.entitlement.effectiveStatus, "active");
+    assert.equal(reconcileJson.entitlement.planCode, "starter");
+
+    // Scenario 5 & 6: Workspace manual sync returns independent tenantSync and licenceSync status
+    const syncRes = await fetch(`${baseUrl}/api/workspace/licence/sync`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tenantASession.token}` },
+    });
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as {
+      tenantSync: { ok: boolean; status: string };
+      licenceSync: { ok: boolean; status: string; licenceKey: string | null };
+    };
+    assert.equal(syncJson.tenantSync.ok, true);
+    assert.equal(syncJson.licenceSync.ok, true);
+    assert.equal(syncJson.licenceSync.licenceKey, targetKey);
+
+    // Wrong HTTP methods on newly added platform routes return 405 with Allow header
+    const newMethodChecks: Array<{ path: string; method: string; allow: string }> = [
+      { path: "/api/v1/platform/tenants/tnt_1/licence", method: "DELETE", allow: "GET, PUT" },
+      { path: "/api/v1/platform/tenants/tnt_1/reconcile", method: "GET", allow: "POST" },
+      { path: "/api/v1/platform/events", method: "GET", allow: "POST" },
+      { path: "/api/v1/platform/licences/events", method: "GET", allow: "POST" },
+    ];
+    for (const check of newMethodChecks) {
+      const r = await fetch(`${baseUrl}${check.path}`, { method: check.method });
+      assert.equal(r.status, 405, `Expected 405 for ${check.method} ${check.path}`);
+      assert.equal(r.headers.get("allow"), check.allow);
+    }
   } finally {
     delete process.env.PLATFORM_ADMIN_PUBLIC_KEY_PEM;
     delete process.env.PLATFORM_ADMIN_ISSUER;

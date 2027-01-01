@@ -650,11 +650,23 @@ export default function App() {
             />
           ) : activeView === "workspace" ? (
             <WorkspaceView
+              tenant={tenant}
               currentUserId={user.id}
               currentRole={user.role || "member"}
               mailboxes={mailboxes}
               entitlement={entitlement}
               usage={usage}
+              onEntitlementUpdated={(payload) => {
+                setEntitlement(payload.entitlement);
+                setUsage(payload.usage);
+                if (payload.externalTenantId) {
+                  setTenant((prev) =>
+                    prev
+                      ? { ...prev, externalTenantId: payload.externalTenantId! }
+                      : prev
+                  );
+                }
+              }}
               onNotify={showToast}
             />
           ) : activeView === "settings" ? (

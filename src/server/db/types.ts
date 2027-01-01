@@ -155,6 +155,49 @@ export interface SubscriptionEntitlementRecord {
   verifiedAt: Date;
   expiresAt: Date | null;
   gracePeriodEndsAt: Date | null;
+  externalTenantId: string | null;
+  licenceId: string | null;
+  licenceKey: string | null;
+  startsAt: Date | null;
+  renewedAt: Date | null;
+  revokedAt: Date | null;
+  revocationReason: string | null;
+  lastSyncStatus: string;
+  lastSyncError: string | null;
+  lastSyncedAt: Date | null;
+  lastEventId: string | null;
+  lastEventType: string | null;
+  authoritativeSource: string;
+  updatedAt: Date;
+}
+
+export interface TenantLicenceRecord {
+  id: string;
+  licenceKey: string;
+  licenceId: string | null;
+  tenantId: string | null;
+  externalTenantId: string | null;
+  status: string;
+  planType: string;
+  maxUsers: number;
+  maxMailboxes: number;
+  maxPrimaryMailboxes: number | null;
+  maxConnectedAccounts: number | null;
+  maxAttachmentSizeMb: number;
+  features: string[];
+  startsAt: Date | null;
+  expiresAt: Date | null;
+  renewedAt: Date | null;
+  revokedAt: Date | null;
+  revocationReason: string | null;
+  sourceVersion: number;
+  signature: string | null;
+  lastEventId: string | null;
+  lastEventType: string | null;
+  lastSyncStatus: string;
+  lastSyncError: string | null;
+  lastSyncedAt: Date;
+  createdAt: Date;
   updatedAt: Date;
 }
 
@@ -187,6 +230,8 @@ export interface PlatformEventRecord {
   id: string;
   jti: string;
   idempotencyKey: string;
+  eventId: string | null;
+  eventType: string | null;
   tenantId: string | null;
   endpoint: string;
   method: string;
