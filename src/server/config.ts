@@ -139,12 +139,17 @@ export const config = {
     clientApiSigningSecret: () =>
       process.env.CLIENT_API_SIGNING_SECRET?.trim() || "",
     mailcoreApiBaseUrl: () =>
-      (process.env.MAILCORE_API_BASE_URL?.trim() || "").replace(/\/+$/, ""),
+      (process.env.MAILCORE_API_BASE_URL?.trim() || "")
+        .replace(/^(["'])(.*)\1$/, "$2")
+        .trim()
+        .replace(/\/+$/, ""),
     outboundPrivateKeyPem: () =>
-      (process.env.MAILHARBOR_PRIVATE_KEY_PEM?.trim() || "").replace(
-        /\\n/g,
-        "\n"
-      ),
+      (process.env.MAILHARBOR_PRIVATE_KEY_PEM?.trim() || "")
+        .replace(/^(["'])(.*)\1$/s, "$2")
+        .replace(/\\r\\n/g, "\n")
+        .replace(/\\n/g, "\n")
+        .replace(/\r\n/g, "\n")
+        .trim(),
     outboundKeyId: () => process.env.MAILHARBOR_API_KEY_ID?.trim() || "",
     outboundIssuer: () =>
       process.env.MAILHARBOR_JWT_ISSUER?.trim() || "mailharbor-client-app",

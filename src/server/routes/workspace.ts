@@ -23,6 +23,7 @@ import {
 import {
   fetchMailcorePlans,
   fetchMailcoreTenantSnapshot,
+  getMailcorePullConfigStatus,
   isMailcorePullConfigured,
   requestMailcoreLicenceActivation,
   requestMailcorePlanChange,
@@ -107,9 +108,15 @@ async function resolvePlansCatalog(forceSync = false): Promise<{
   source: "mailcore" | "catalog";
   lastSyncedAt: string | null;
   mailcorePullConfigured: boolean;
+  mailcoreConfigStatus: { hasBaseUrl: boolean; hasPrivateKey: boolean };
   syncError: string | null;
 }> {
-  const pullConfigured = isMailcorePullConfigured();
+  const cfg = getMailcorePullConfigStatus();
+  const pullConfigured = cfg.configured;
+  const mailcoreConfigStatus = {
+    hasBaseUrl: cfg.hasBaseUrl,
+    hasPrivateKey: cfg.hasPrivateKey,
+  };
   const isFresh =
     cachedMailcorePlans !== null &&
     Date.now() - Date.parse(cachedMailcorePlans.syncedAt) < PLAN_CACHE_TTL_MS;
@@ -126,6 +133,7 @@ async function resolvePlansCatalog(forceSync = false): Promise<{
         source: "mailcore",
         lastSyncedAt: cachedMailcorePlans.syncedAt,
         mailcorePullConfigured: true,
+        mailcoreConfigStatus,
         syncError: null,
       };
     }
@@ -134,6 +142,7 @@ async function resolvePlansCatalog(forceSync = false): Promise<{
       source: cachedMailcorePlans ? "mailcore" : "catalog",
       lastSyncedAt: cachedMailcorePlans?.syncedAt ?? null,
       mailcorePullConfigured: true,
+      mailcoreConfigStatus,
       syncError: fetched.error || "Could not sync plans from Mailcore.",
     };
   }
@@ -143,6 +152,7 @@ async function resolvePlansCatalog(forceSync = false): Promise<{
     source: cachedMailcorePlans ? "mailcore" : "catalog",
     lastSyncedAt: cachedMailcorePlans?.syncedAt ?? null,
     mailcorePullConfigured: pullConfigured,
+    mailcoreConfigStatus,
     syncError: null,
   };
 }
@@ -151,10 +161,18 @@ const changePlanSchema = z.object({
   targetPlan: z.string().trim().min(1).max(60),
 });
 
-workspaceRouter.get("/plans", async (_req, res, next) => {
+workspaceRouter.get("/plans", async (req, res, next) => {
   try {
     const result = await resolvePlansCatalog(false);
-    res.json(result);
+    const isAdmin = req.auth?.role === "owner" || req.auth?.role === "admin";
+    res.json({
+      plans: result.plans,
+      source: result.source,
+      lastSyncedAt: result.lastSyncedAt,
+      mailcorePullConfigured: result.mailcorePullConfigured,
+      syncError: result.syncError,
+      ...(isAdmin ? { mailcoreConfigStatus: result.mailcoreConfigStatus } : {}),
+    });
   } catch (err) {
     next(err);
   }
@@ -237,10 +255,14 @@ workspaceRouter.post(
       const action: "upgrade" | "downgrade" =
         targetIdx > currentIdx ? "upgrade" : "downgrade";
 
-      if (!isMailcorePullConfigured()) {
+      const mailcoreCfg = getMailcorePullConfigStatus();
+      if (!mailcoreCfg.configured) {
+        const missing = [
+          !mailcoreCfg.hasBaseUrl ? "MAILCORE_API_BASE_URL" : null,
+          !mailcoreCfg.hasPrivateKey ? "MAILHARBOR_PRIVATE_KEY_PEM" : null,
+        ].filter(Boolean);
         res.status(409).json({
-          error:
-            "Direct plan changes require Mailcore API sync (MAILCORE_API_BASE_URL). Activate a licence key from Mailcore or ask your Mailcore administrator to change your plan.",
+          error: `Direct plan changes require Mailcore API sync (missing: ${missing.join(", ")}). Confirm the variables are set for this environment and redeploy/restart the backend, or activate a licence key from Mailcore.`,
           code: "MAILCORE_NOT_CONFIGURED",
           action,
         });

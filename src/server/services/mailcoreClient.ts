@@ -16,11 +16,22 @@ async function getSigningKey(pem: string) {
   return key;
 }
 
+export function getMailcorePullConfigStatus(): {
+  configured: boolean;
+  hasBaseUrl: boolean;
+  hasPrivateKey: boolean;
+} {
+  const hasBaseUrl = Boolean(config.platform.mailcoreApiBaseUrl());
+  const hasPrivateKey = Boolean(config.platform.outboundPrivateKeyPem());
+  return {
+    configured: hasBaseUrl && hasPrivateKey,
+    hasBaseUrl,
+    hasPrivateKey,
+  };
+}
+
 export function isMailcorePullConfigured(): boolean {
-  return Boolean(
-    config.platform.mailcoreApiBaseUrl() &&
-      config.platform.outboundPrivateKeyPem()
-  );
+  return getMailcorePullConfigStatus().configured;
 }
 
 function validateMailcoreBaseUrl(rawUrl: string): URL {
@@ -99,28 +110,28 @@ export async function requestMailcoreLicenceActivation(input: {
   error?: string;
   licence?: MailcoreAuthoritativeLicencePayload;
 }> {
-  const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
-  const endpointPath = "/licences/activate";
-  const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
-  const rawBody = JSON.stringify({
-    licenceKey: input.licenceKey,
-    tenantId: input.canonicalTenantId,
-    internalTenantId: input.internalTenantId,
-    organizationName: input.organizationName,
-  });
-
-  const jwt = await signOutboundRequest("POST", url.pathname, rawBody);
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${jwt}`,
-    "X-Idempotency-Key": crypto.randomUUID(),
-  };
-  const keyId = config.platform.outboundKeyId();
-  if (keyId) headers["X-Platform-Key-Id"] = keyId;
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
+    const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
+    const endpointPath = "/licences/activate";
+    const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
+    const rawBody = JSON.stringify({
+      licenceKey: input.licenceKey,
+      tenantId: input.canonicalTenantId,
+      internalTenantId: input.internalTenantId,
+      organizationName: input.organizationName,
+    });
+
+    const jwt = await signOutboundRequest("POST", url.pathname, rawBody);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${jwt}`,
+      "X-Idempotency-Key": crypto.randomUUID(),
+    };
+    const keyId = config.platform.outboundKeyId();
+    if (keyId) headers["X-Platform-Key-Id"] = keyId;
+
     const res = await fetch(url.toString(), {
       method: "POST",
       headers,
@@ -157,7 +168,9 @@ export async function requestMailcoreLicenceActivation(input: {
       error:
         err instanceof Error && err.name === "AbortError"
           ? "Mailcore API timed out while validating the licence key."
-          : "Could not reach Mailcore API to validate the licence key.",
+          : err instanceof Error && err.message
+            ? `Could not contact Mailcore API: ${err.message}`
+            : "Could not reach Mailcore API to validate the licence key.",
     };
   } finally {
     clearTimeout(timeout);
@@ -172,19 +185,19 @@ export async function fetchMailcoreTenantSnapshot(canonicalTenantId: string): Pr
   tenantStatus?: string;
   licence?: MailcoreAuthoritativeLicencePayload | null;
 }> {
-  const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
-  const endpointPath = `/tenants/${encodeURIComponent(canonicalTenantId)}`;
-  const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
-  const jwt = await signOutboundRequest("GET", url.pathname, "");
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${jwt}`,
-  };
-  const keyId = config.platform.outboundKeyId();
-  if (keyId) headers["X-Platform-Key-Id"] = keyId;
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
+    const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
+    const endpointPath = `/tenants/${encodeURIComponent(canonicalTenantId)}`;
+    const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
+    const jwt = await signOutboundRequest("GET", url.pathname, "");
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${jwt}`,
+    };
+    const keyId = config.platform.outboundKeyId();
+    if (keyId) headers["X-Platform-Key-Id"] = keyId;
+
     const res = await fetch(url.toString(), {
       method: "GET",
       headers,
@@ -218,7 +231,9 @@ export async function fetchMailcoreTenantSnapshot(canonicalTenantId: string): Pr
       error:
         err instanceof Error && err.name === "AbortError"
           ? "Mailcore API timed out during sync."
-          : "Could not reach Mailcore API during sync.",
+          : err instanceof Error && err.message
+            ? `Could not contact Mailcore API: ${err.message}`
+            : "Could not reach Mailcore API during sync.",
     };
   } finally {
     clearTimeout(timeout);
@@ -358,19 +373,19 @@ export async function fetchMailcorePlans(): Promise<{
   error?: string;
   plans?: PlanCatalogEntry[];
 }> {
-  const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
-  const endpointPath = "/plans";
-  const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
-  const jwt = await signOutboundRequest("GET", url.pathname, "");
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${jwt}`,
-  };
-  const keyId = config.platform.outboundKeyId();
-  if (keyId) headers["X-Platform-Key-Id"] = keyId;
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
+    const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
+    const endpointPath = "/plans";
+    const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
+    const jwt = await signOutboundRequest("GET", url.pathname, "");
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${jwt}`,
+    };
+    const keyId = config.platform.outboundKeyId();
+    if (keyId) headers["X-Platform-Key-Id"] = keyId;
+
     const res = await fetch(url.toString(), {
       method: "GET",
       headers,
@@ -419,7 +434,9 @@ export async function fetchMailcorePlans(): Promise<{
       error:
         err instanceof Error && err.name === "AbortError"
           ? "Mailcore API timed out while syncing plans."
-          : "Could not reach Mailcore API to sync plans.",
+          : err instanceof Error && err.message
+            ? `Could not sync plans from Mailcore: ${err.message}`
+            : "Could not reach Mailcore API to sync plans.",
     };
   } finally {
     clearTimeout(timeout);
@@ -442,29 +459,29 @@ export async function requestMailcorePlanChange(input: {
   pending?: boolean;
   message?: string;
 }> {
-  const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
-  const endpointPath = `/tenants/${encodeURIComponent(input.canonicalTenantId)}/plan-change`;
-  const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
-  const rawBody = JSON.stringify({
-    tenantId: input.canonicalTenantId,
-    internalTenantId: input.internalTenantId,
-    currentPlanCode: input.currentPlanCode,
-    targetPlanCode: input.targetPlanCode,
-    action: input.action,
-  });
-
-  const jwt = await signOutboundRequest("POST", url.pathname, rawBody);
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${jwt}`,
-    "X-Idempotency-Key": crypto.randomUUID(),
-  };
-  const keyId = config.platform.outboundKeyId();
-  if (keyId) headers["X-Platform-Key-Id"] = keyId;
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
+    const baseUrl = validateMailcoreBaseUrl(config.platform.mailcoreApiBaseUrl());
+    const endpointPath = `/tenants/${encodeURIComponent(input.canonicalTenantId)}/plan-change`;
+    const url = new URL(`${baseUrl.pathname.replace(/\/+$/, "")}${endpointPath}`, baseUrl);
+    const rawBody = JSON.stringify({
+      tenantId: input.canonicalTenantId,
+      internalTenantId: input.internalTenantId,
+      currentPlanCode: input.currentPlanCode,
+      targetPlanCode: input.targetPlanCode,
+      action: input.action,
+    });
+
+    const jwt = await signOutboundRequest("POST", url.pathname, rawBody);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${jwt}`,
+      "X-Idempotency-Key": crypto.randomUUID(),
+    };
+    const keyId = config.platform.outboundKeyId();
+    if (keyId) headers["X-Platform-Key-Id"] = keyId;
+
     const res = await fetch(url.toString(), {
       method: "POST",
       headers,
@@ -519,7 +536,9 @@ export async function requestMailcorePlanChange(input: {
       error:
         err instanceof Error && err.name === "AbortError"
           ? "Mailcore API timed out while submitting the plan change."
-          : "Could not reach Mailcore API to request the plan change.",
+          : err instanceof Error && err.message
+            ? `Could not submit plan change to Mailcore: ${err.message}`
+            : "Could not reach Mailcore API to request the plan change.",
     };
   } finally {
     clearTimeout(timeout);

@@ -37,6 +37,7 @@ interface PlansApiResponse {
   source: "mailcore" | "catalog";
   lastSyncedAt: string | null;
   mailcorePullConfigured: boolean;
+  mailcoreConfigStatus?: { hasBaseUrl: boolean; hasPrivateKey: boolean };
   syncError: string | null;
 }
 
@@ -54,6 +55,11 @@ export function PlansView({
   const [planSource, setPlanSource] = useState<"mailcore" | "catalog">("catalog");
   const [plansLastSyncedAt, setPlansLastSyncedAt] = useState<string | null>(null);
   const [mailcorePullConfigured, setMailcorePullConfigured] = useState(false);
+  const [mailcoreConfigStatus, setMailcoreConfigStatus] = useState<{
+    hasBaseUrl: boolean;
+    hasPrivateKey: boolean;
+  } | null>(null);
+  const [plansLoaded, setPlansLoaded] = useState(false);
   const [planSyncError, setPlanSyncError] = useState<string | null>(null);
   const [plansSyncing, setPlansSyncing] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -91,6 +97,8 @@ export function PlansView({
       setPlanSource(plansRes.source);
       setPlansLastSyncedAt(plansRes.lastSyncedAt);
       setMailcorePullConfigured(plansRes.mailcorePullConfigured);
+      setMailcoreConfigStatus(plansRes.mailcoreConfigStatus ?? null);
+      setPlansLoaded(true);
       setPlanSyncError(plansRes.syncError);
 
       if (isAdmin) {
@@ -140,6 +148,8 @@ export function PlansView({
       setPlanSource(res.source);
       setPlansLastSyncedAt(res.lastSyncedAt);
       setMailcorePullConfigured(res.mailcorePullConfigured);
+      setMailcoreConfigStatus(res.mailcoreConfigStatus ?? null);
+      setPlansLoaded(true);
       setPlanSyncError(res.syncError);
       if (res.ok) {
         onNotify(
@@ -382,17 +392,37 @@ export function PlansView({
           </div>
         )}
 
-        {!mailcorePullConfigured && isAdmin && !loading && (
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-            Live Mailcore plan sync is not configured yet (set{" "}
-            <span className="font-mono text-slate-800 dark:text-slate-100">
-              MAILCORE_API_BASE_URL
-            </span>{" "}
-            and{" "}
-            <span className="font-mono text-slate-800 dark:text-slate-100">
-              MAILHARBOR_PRIVATE_KEY_PEM
-            </span>{" "}
-            to fetch live plans and submit upgrades/downgrades directly).
+        {plansLoaded && !mailcorePullConfigured && isAdmin && !loading && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+            <p>
+              Live Mailcore plan sync is not configured in this running server instance.
+              {mailcoreConfigStatus && (
+                <>
+                  {" "}
+                  Missing:{" "}
+                  <span className="font-mono text-slate-800 dark:text-slate-100">
+                    {[
+                      !mailcoreConfigStatus.hasBaseUrl ? "MAILCORE_API_BASE_URL" : null,
+                      !mailcoreConfigStatus.hasPrivateKey ? "MAILHARBOR_PRIVATE_KEY_PEM" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                  .
+                </>
+              )}
+            </p>
+            <p className="text-slate-500 dark:text-slate-400">
+              If you already added{" "}
+              <span className="font-mono text-slate-700 dark:text-slate-200">
+                MAILCORE_API_BASE_URL
+              </span>{" "}
+              and{" "}
+              <span className="font-mono text-slate-700 dark:text-slate-200">
+                MAILHARBOR_PRIVATE_KEY_PEM
+              </span>{" "}
+              in your hosting environment, confirm they are enabled for the active environment (e.g. Production) and redeploy/restart the backend so the new variables take effect.
+            </p>
           </div>
         )}
 
