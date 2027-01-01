@@ -95,6 +95,10 @@ export function createApiApp(): express.Express {
       databaseMode: hasDbUrl ? "postgresql" : "local_ephemeral",
       dbConnected: hasDbUrl ? dbHealth.dbConnected : undefined,
       schemaReady: hasDbUrl ? dbHealth.schemaReady : undefined,
+      missingMigrations:
+        hasDbUrl && dbHealth.missingMigrations?.length
+          ? dbHealth.missingMigrations
+          : undefined,
       dbErrorCode: dbHealth.errorCode,
       mailer,
       timestamp: new Date().toISOString(),

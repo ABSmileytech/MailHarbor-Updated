@@ -46,6 +46,9 @@ export async function verifyPassword(
   password: string,
   storedHash: string
 ): Promise<boolean> {
+  if (typeof password !== "string" || typeof storedHash !== "string") {
+    return false;
+  }
   const parts = storedHash.split("$");
   if (parts.length !== 6 || parts[0] !== "scrypt") {
     return false;

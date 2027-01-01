@@ -511,6 +511,7 @@ authRouter.post("/login", authLimiter, async (req, res, next) => {
         return true;
       }
 
+      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
       const rawSessionToken = generateOpaqueToken(32);
       await store.createSession({
         tenantId: tenant.id,
@@ -536,7 +537,6 @@ authRouter.post("/login", authLimiter, async (req, res, next) => {
         metadata: { emailAddress: mailbox.emailAddress },
       });
 
-      const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
       res.json({
         sessionToken: rawSessionToken,
         sessionScope: "mailbox",
@@ -705,11 +705,17 @@ authRouter.post("/login", authLimiter, async (req, res, next) => {
       return;
     }
 
+    const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
     const updatedUser = await store.updateUser(user.id, {
       failedLoginAttempts: 0,
       lockedUntil: null,
       lastLoginAt: new Date(),
     });
+    const publicUser = await buildEnrichedPublicUser(
+      updatedUser ?? user,
+      tenant.id,
+      membership.role
+    );
 
     const rawSessionToken = generateOpaqueToken(32);
     await store.createSession({
@@ -732,13 +738,6 @@ authRouter.post("/login", authLimiter, async (req, res, next) => {
       outcome: "success",
       ipAddress: req.ip || null,
     });
-
-    const { entitlement, usage } = await getTenantEntitlementAndUsage(tenant.id);
-    const publicUser = await buildEnrichedPublicUser(
-      updatedUser ?? user,
-      tenant.id,
-      membership.role
-    );
 
     res.json({
       sessionToken: rawSessionToken,

@@ -27,8 +27,9 @@ Separate Super Admin Portal ──► /api/v1/platform/* (Ed25519 Signed JWT)
    - `drizzle/0001_initial_schema.sql`
    - `drizzle/0002_mailbox_login_and_avatars.sql`
    - `drizzle/0003_stage2_workspace_and_features.sql`
+   - `drizzle/0004_licence_sync_and_activation.sql`
    *(Or run `npm run db:push` locally with `DATABASE_URL` set.)*
-4. Confirm all Stage 1 and Stage 2 tables were created (24 tables total, including `profile_images`, `user_profiles`, `email_signatures`, `user_preferences`, `notification_preferences`, `contact_groups`, `contacts`, `two_factor_auth`, `recovery_codes`, `workspace_invitations`, and `mailbox_assignments`).
+4. Confirm all Stage 1, Stage 2, and licence-sync tables were created (25 tables total, including `profile_images`, `user_profiles`, `email_signatures`, `user_preferences`, `notification_preferences`, `contact_groups`, `contacts`, `two_factor_auth`, `recovery_codes`, `workspace_invitations`, `mailbox_assignments`, and `tenant_licences`).
 
 ---
 

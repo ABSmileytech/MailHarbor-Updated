@@ -1552,35 +1552,107 @@ export const store = {
   ): Promise<SubscriptionEntitlementRecord> {
     const db = getPostgresDb();
     if (db) {
-      const [existing] = await db
-        .select()
-        .from(subscriptionEntitlements)
-        .where(eq(subscriptionEntitlements.tenantId, tenantId))
-        .limit(1);
-      if (existing) return existing;
+      try {
+        const [existing] = await db
+          .select()
+          .from(subscriptionEntitlements)
+          .where(eq(subscriptionEntitlements.tenantId, tenantId))
+          .limit(1);
+        if (existing) return existing;
 
-      const now = new Date();
-      const [created] = await db
-        .insert(subscriptionEntitlements)
-        .values({
-          tenantId,
-          planType: config.defaultFreePlan.planType,
-          maxUsers: config.defaultFreePlan.maxUsers,
-          maxMailboxes: config.defaultFreePlan.maxMailboxes,
-          maxAttachmentSizeMb: config.defaultFreePlan.maxAttachmentSizeMb,
-          features: config.defaultFreePlan.features,
-          licenseStatus: "active",
-          sourceVersion: 1,
-          verifiedAt: now,
-          expiresAt: null,
-          gracePeriodEndsAt: new Date(
-            now.getTime() + config.entitlementGracePeriodMs
-          ),
+        const now = new Date();
+        const [created] = await db
+          .insert(subscriptionEntitlements)
+          .values({
+            tenantId,
+            planType: config.defaultFreePlan.planType,
+            maxUsers: config.defaultFreePlan.maxUsers,
+            maxMailboxes: config.defaultFreePlan.maxMailboxes,
+            maxAttachmentSizeMb: config.defaultFreePlan.maxAttachmentSizeMb,
+            features: config.defaultFreePlan.features,
+            licenseStatus: "active",
+            sourceVersion: 1,
+            verifiedAt: now,
+            expiresAt: null,
+            gracePeriodEndsAt: new Date(
+              now.getTime() + config.entitlementGracePeriodMs
+            ),
+            lastSyncStatus: "never",
+            authoritativeSource: "local_default",
+          })
+          .returning();
+        return created;
+      } catch (err) {
+        const errCode =
+          (err as { code?: string; cause?: { code?: string } })?.code ||
+          (err as { cause?: { code?: string } })?.cause?.code;
+        if (errCode !== "42703") {
+          throw err;
+        }
+        // Fallback when migration 0004_licence_sync_and_activation.sql has not been applied yet.
+        // Preserves the exact tenant plan, quotas, features, and license status stored in Postgres.
+        console.warn(
+          "[db] subscription_entitlements is missing migration 0004 columns; falling back to base entitlement columns. Run drizzle/0004_licence_sync_and_activation.sql in Supabase."
+        );
+        const baseColumns = {
+          id: subscriptionEntitlements.id,
+          tenantId: subscriptionEntitlements.tenantId,
+          planType: subscriptionEntitlements.planType,
+          maxUsers: subscriptionEntitlements.maxUsers,
+          maxMailboxes: subscriptionEntitlements.maxMailboxes,
+          maxAttachmentSizeMb: subscriptionEntitlements.maxAttachmentSizeMb,
+          features: subscriptionEntitlements.features,
+          licenseStatus: subscriptionEntitlements.licenseStatus,
+          sourceVersion: subscriptionEntitlements.sourceVersion,
+          verifiedAt: subscriptionEntitlements.verifiedAt,
+          expiresAt: subscriptionEntitlements.expiresAt,
+          gracePeriodEndsAt: subscriptionEntitlements.gracePeriodEndsAt,
+          updatedAt: subscriptionEntitlements.updatedAt,
+        };
+        const [existingBase] = await db
+          .select(baseColumns)
+          .from(subscriptionEntitlements)
+          .where(eq(subscriptionEntitlements.tenantId, tenantId))
+          .limit(1);
+        const row =
+          existingBase ??
+          (
+            await db
+              .insert(subscriptionEntitlements)
+              .values({
+                tenantId,
+                planType: config.defaultFreePlan.planType,
+                maxUsers: config.defaultFreePlan.maxUsers,
+                maxMailboxes: config.defaultFreePlan.maxMailboxes,
+                maxAttachmentSizeMb: config.defaultFreePlan.maxAttachmentSizeMb,
+                features: config.defaultFreePlan.features,
+                licenseStatus: "active",
+                sourceVersion: 1,
+                verifiedAt: new Date(),
+                expiresAt: null,
+                gracePeriodEndsAt: new Date(
+                  Date.now() + config.entitlementGracePeriodMs
+                ),
+              })
+              .returning(baseColumns)
+          )[0];
+        return {
+          ...row,
+          externalTenantId: null,
+          licenceId: null,
+          licenceKey: null,
+          startsAt: null,
+          renewedAt: null,
+          revokedAt: null,
+          revocationReason: null,
           lastSyncStatus: "never",
+          lastSyncError: null,
+          lastSyncedAt: null,
+          lastEventId: null,
+          lastEventType: null,
           authoritativeSource: "local_default",
-        })
-        .returning();
-      return created;
+        };
+      }
     }
 
     const s = localStore.state;
