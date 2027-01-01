@@ -50,8 +50,11 @@ export function errorHandler(
   _next: NextFunction
 ): void {
   if (err instanceof ZodError) {
+    const firstIssue = err.issues[0];
+    const firstPath = firstIssue?.path.join(".");
+    const firstMessage = firstIssue?.message || "Invalid request payload.";
     res.status(400).json({
-      error: err.issues[0]?.message || "Invalid request payload.",
+      error: firstPath ? `${firstPath}: ${firstMessage}` : firstMessage,
       code: "VALIDATION_ERROR",
       issues: err.issues.map((i) => ({
         path: i.path.join("."),

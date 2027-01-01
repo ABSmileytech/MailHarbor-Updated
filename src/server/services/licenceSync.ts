@@ -80,6 +80,40 @@ export function parseDateInput(
   return Number.isNaN(parsed.getTime()) ? fallback : parsed;
 }
 
+/**
+ * Accepts either a list of enabled feature names (`string[]`) or a feature-flag
+ * object map (e.g. `{ custom_branding: true, sso: false }`).
+ * For object maps, explicit truthy entries are added to `baseFeatures` and
+ * explicit falsy entries are removed so partial maps don't disable core mail access.
+ */
+export function normalizeFeaturesInput(
+  raw: unknown,
+  baseFeatures?: string[]
+): string[] | undefined {
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+  if (raw && typeof raw === "object") {
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length === 0) return undefined;
+    const set = new Set<string>(baseFeatures ?? []);
+    for (const [rawKey, value] of entries) {
+      const key = rawKey.trim();
+      if (!key) continue;
+      if (value === true || value === 1 || value === "enabled") {
+        set.add(key);
+      } else if (value === false || value === 0 || value === "disabled") {
+        set.delete(key);
+      }
+    }
+    return [...set];
+  }
+  return undefined;
+}
+
 export interface LicenceSyncInput {
   licenceKey?: string | null;
   licenceId?: string | null;
@@ -93,7 +127,7 @@ export interface LicenceSyncInput {
   maxPrimaryMailboxes?: number | null;
   maxConnectedAccounts?: number | null;
   maxAttachmentSizeMb?: number | null;
-  features?: string[];
+  features?: string[] | Record<string, unknown>;
   startsAt?: string | null;
   expiresAt?: string | null;
   renewedAt?: string | null;
@@ -254,11 +288,9 @@ export async function applyAuthoritativeLicenceToTenant(params: {
         defaults.maxAttachmentSizeMb);
 
   const resolvedFeatures =
-    input.features ??
-    (Array.isArray(entObj.features) &&
-    entObj.features.every((f) => typeof f === "string")
-      ? (entObj.features as string[])
-      : defaults.features);
+    normalizeFeaturesInput(input.features, defaults.features) ??
+    normalizeFeaturesInput(entObj.features, defaults.features) ??
+    defaults.features;
 
   const now = new Date();
   const startsAt = parseDateInput(

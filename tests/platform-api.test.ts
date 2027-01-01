@@ -1566,6 +1566,45 @@ test("Licence event sync, MC-3D60-3387-04B8-F3B3 revocation, mismatch rejection,
     assert.equal(syncJson.licenceSync.ok, true);
     assert.equal(syncJson.licenceSync.licenceKey, targetKey);
 
+    // Feature-flag object map accepted on PUT /subscription (preserves baseline plan features)
+    const objFeaturesRes = await platformCall(
+      "PUT",
+      "/api/v1/platform/tenants/tnt_3b474cfc-8d9/subscription",
+      "platform:subscriptions:write",
+      {
+        planCode: "starter",
+        status: "active",
+        version: 10,
+        features: {
+          custom_branding: true,
+          two_factor_authentication: false,
+        },
+      }
+    );
+    assert.equal(objFeaturesRes.status, 200);
+    const objFeaturesJson = (await objFeaturesRes.json()) as {
+      entitlement: { features: string[] };
+    };
+    assert.ok(objFeaturesJson.entitlement.features.includes("imap_smtp"));
+    assert.ok(objFeaturesJson.entitlement.features.includes("custom_branding"));
+    assert.ok(!objFeaturesJson.entitlement.features.includes("two_factor_authentication"));
+
+    // Invalid features type still returns 400 and identifies the field path in `error`
+    const badFeaturesRes = await platformCall(
+      "PUT",
+      "/api/v1/platform/tenants/tnt_3b474cfc-8d9/subscription",
+      "platform:subscriptions:write",
+      {
+        planCode: "starter",
+        status: "active",
+        features: 123,
+      }
+    );
+    assert.equal(badFeaturesRes.status, 400);
+    const badFeaturesJson = (await badFeaturesRes.json()) as { error: string; code: string };
+    assert.equal(badFeaturesJson.code, "VALIDATION_ERROR");
+    assert.ok(badFeaturesJson.error.startsWith("features:"));
+
     // Wrong HTTP methods on newly added platform routes return 405 with Allow header
     const newMethodChecks: Array<{ path: string; method: string; allow: string }> = [
       { path: "/api/v1/platform/tenants/tnt_1/licence", method: "DELETE", allow: "GET, PUT" },

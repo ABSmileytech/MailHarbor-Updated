@@ -74,7 +74,7 @@ export interface MailcoreAuthoritativeLicencePayload {
   maxPrimaryMailboxes?: number | null;
   maxConnectedAccounts?: number | null;
   maxAttachmentSizeMb?: number | null;
-  features?: string[];
+  features?: string[] | Record<string, unknown>;
   startsAt?: string | null;
   expiresAt?: string | null;
   renewedAt?: string | null;

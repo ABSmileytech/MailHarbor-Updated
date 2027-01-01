@@ -19,6 +19,7 @@ import {
   LicenceSyncError,
   applyAuthoritativeLicenceToTenant,
   getPlanDefaults,
+  normalizeFeaturesInput,
   normalizeLicenseStatus,
   parseDateInput,
 } from "../services/licenceSync.ts";
@@ -132,7 +133,7 @@ const createTenantSchema = z
         maxUsers: z.number().int().min(1).max(10000).default(1),
         maxMailboxes: z.number().int().min(1).max(10000).default(4),
         maxAttachmentSizeMb: z.number().int().min(1).max(100).default(15),
-        features: z.array(z.string()).optional(),
+        features: z.union([z.array(z.string()), z.record(z.string(), z.unknown())]).optional(),
         expiresAt: isoDateTimeOrNullSchema,
       })
       .optional(),
@@ -166,7 +167,7 @@ const licenceFieldsShape = {
   maxUsers: positiveIntOrNullSchema,
   maxMailboxes: positiveIntOrNullSchema,
   maxAttachmentSizeMb: z.number().int().min(1).max(100).nullable().optional(),
-  features: z.array(z.string()).optional(),
+  features: z.union([z.array(z.string()), z.record(z.string(), z.unknown())]).optional(),
   startsAt: isoDateTimeOrNullSchema,
   expiresAt: isoDateTimeOrNullSchema,
   renewedAt: isoDateTimeOrNullSchema,
@@ -355,7 +356,11 @@ platformRouter.post(
           maxUsers: input.plan.maxUsers,
           maxMailboxes: input.plan.maxMailboxes,
           maxAttachmentSizeMb: input.plan.maxAttachmentSizeMb,
-          features: input.plan.features || getPlanFeatures(input.plan.planType),
+          features:
+            normalizeFeaturesInput(
+              input.plan.features,
+              getPlanFeatures(input.plan.planType)
+            ) ?? getPlanFeatures(input.plan.planType),
           licenseStatus: "active",
           sourceVersion: 1,
           verifiedAt: now,
@@ -1096,8 +1101,10 @@ async function handlePlatformEvent(
           : (mergedPayload.maxAttachmentSizeMb as number | null | undefined),
       features:
         parsed.features ??
-        (Array.isArray(mergedPayload.features)
-          ? (mergedPayload.features as string[])
+        (Array.isArray(mergedPayload.features) ||
+        (mergedPayload.features !== null &&
+          typeof mergedPayload.features === "object")
+          ? (mergedPayload.features as string[] | Record<string, unknown>)
           : undefined),
       startsAt:
         parsed.startsAt !== undefined
@@ -1194,7 +1201,9 @@ async function handlePlatformEvent(
           Math.max(0, maxMailboxes - Math.min(1, maxMailboxes)),
         maxAttachmentSizeMb:
           eventInput.maxAttachmentSizeMb ?? defaults.maxAttachmentSizeMb,
-        features: eventInput.features ?? defaults.features,
+        features:
+          normalizeFeaturesInput(eventInput.features, defaults.features) ??
+          defaults.features,
         startsAt: parseDateInput(eventInput.startsAt, null),
         expiresAt: parseDateInput(eventInput.expiresAt, null),
         renewedAt: parseDateInput(eventInput.renewedAt, null),
